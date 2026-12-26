@@ -1,0 +1,334 @@
+use anyhow::Result;
+use std::{fs, io::Write, path::Path, sync::atomic::Ordering};
+use tempfile::tempdir;
+use vsem_winrar::*;
+
+fn progress() -> Progress {
+    Progress::default()
+}
+fn roundtrip(f: Format, pass: &str) -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    let src = root.join("Проект");
+    fs::create_dir_all(src.join("Empty"))?;
+    fs::write(src.join("пример.txt"), "Hello VSEM!")?;
+    fs::write(src.join("zero"), "")?;
+    fs::write(src.join("é.bin"), vec![41; 209715])?;
+    let out = root.join(format!("pack.{}", f.suffix()));
+    create(&[src], &out, f, 3, pass, &progress())?;
+    let rows = inspect(&out, pass, &progress())?;
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    verify(&out, pass, &progress())?;
+    let name = "Проект/пример.txt";
+    assert_eq!(preview(&out, pass, name, &progress())?, b"Hello VSEM!");
+    let all = root.join("all");
+    if !pass.is_empty() {
+        assert!(extract(&out, "wrong", &all, None, &progress()).is_err());
+        assert!(!all.exists());
+    }
+    extract(&out, pass, &all, None, &progress())?;
+    assert!(all.join("Проект/Empty").is_dir());
+    assert_eq!(fs::read(all.join("Проект/zero"))?, b"");
+    assert_eq!(fs::read(all.join("Проект/é.bin"))?, vec![41; 209715]);
+    let some = root.join("one");
+    extract(&out, pass, &some, Some(name), &progress())?;
+    assert_eq!(fs::read(some.join(name))?, b"Hello VSEM!");
+    assert!(!some.join("Проект/é.bin").exists());
+    Ok(())
+}
+#[test]
+fn zip_normal() -> Result<()> {
+    roundtrip(Format::Zip, "")
+}
+#[test]
+fn zip_aes() -> Result<()> {
+    roundtrip(Format::Zip, "пароль #123")
+}
+#[test]
+fn seven_normal() -> Result<()> {
+    roundtrip(Format::Seven, "")
+}
+#[test]
+fn seven_aes() -> Result<()> {
+    roundtrip(Format::Seven, "пароль #123")
+}
+#[test]
+fn tar_raw() -> Result<()> {
+    roundtrip(Format::Tar, "")
+}
+#[test]
+fn tar_gzip() -> Result<()> {
+    roundtrip(Format::Tgz, "")
+}
+#[test]
+fn tar_zstd() -> Result<()> {
+    roundtrip(Format::Tzst, "")
+}
+#[test]
+fn streams() -> Result<()> {
+    let t = tempdir()?;
+    let input = t.path().join("f");
+    fs::write(&input, [1, 2, 3])?;
+    for f in [Format::Gz, Format::Zst] {
+        let a = t.path().join(format!("f.{}", f.suffix()));
+        create(std::slice::from_ref(&input), &a, f, 3, "", &progress())?;
+        let out = t.path().join(f.suffix());
+        extract(&a, "", &out, None, &progress())?;
+        assert_eq!(fs::read(out.join("f"))?, [1, 2, 3]);
+        let file = fs::OpenOptions::new().write(true).open(&a)?;
+        file.set_len(file.metadata()?.len() - 2)?;
+        assert!(verify(&a, "", &progress()).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn rar_5() -> Result<()> {
+    let a = Path::new("tests/hello.rar");
+    let t = tempdir()?;
+    let out = t.path().join("read");
+    assert_eq!(inspect(a, "", &progress())?[0].name, "hello.txt");
+    extract(a, "", &out, None, &progress())?;
+    assert_eq!(fs::read(out.join("hello.txt"))?, b"VSEM archive test\n");
+    Ok(())
+}
+#[test]
+fn traversal_and_devices() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("bad.zip");
+    let out = t.path().join("dir");
+    for name in [
+        "../escape",
+        "..\\escape",
+        "/absolute",
+        "C:\\file",
+        "path/NUL.txt",
+        "a:b",
+        "CON",
+        "com1.log",
+        "bad./file",
+    ] {
+        let mut z = zip::ZipWriter::new(fs::File::create(&a)?);
+        z.start_file("first", zip::write::SimpleFileOptions::default())?;
+        z.write_all(b"ok")?;
+        z.start_file(name, zip::write::SimpleFileOptions::default())?;
+        z.write_all(b"bad")?;
+        z.finish()?;
+        assert!(extract(&a, "", &out, None, &progress()).is_err(), "{name}");
+        assert!(!out.exists() && !t.path().join("escape").exists());
+    }
+    Ok(())
+}
+#[test]
+fn existing_targets_and_cancel() -> Result<()> {
+    let t = tempdir()?;
+    let src = t.path().join("i");
+    let a = t.path().join("o.zip");
+    fs::write(&src, "keep")?;
+    let p = progress();
+    p.cancelled.store(true, Ordering::Relaxed);
+    assert!(create(std::slice::from_ref(&src), &a, Format::Zip, 3, "", &p).is_err());
+    assert!(!a.exists());
+    fs::write(&a, "archive")?;
+    assert!(
+        create(
+            std::slice::from_ref(&src),
+            &a,
+            Format::Zip,
+            3,
+            "",
+            &progress()
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(a)?, b"archive");
+    assert!(
+        extract(
+            Path::new("tests/hello.rar"),
+            "",
+            t.path(),
+            None,
+            &progress()
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(src)?, b"keep");
+    Ok(())
+}
+#[test]
+fn parallel_zip() -> Result<()> {
+    let t = tempdir()?;
+    let mut files = Vec::new();
+    for i in 0..10 {
+        let f = t.path().join(format!("data{i}"));
+        fs::write(&f, vec![i; 130000])?;
+        files.push(f)
+    }
+    let a = t.path().join("parallel.zip");
+    create(&files, &a, Format::Zip, 3, "", &progress())?;
+    verify(&a, "", &progress())?;
+    assert_eq!(preview(&a, "", "data7", &progress())?, vec![7; 130000]);
+    Ok(())
+}
+#[test]
+fn plaintext_refused() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("a.tar");
+    assert!(
+        create(
+            &["tests/hello.rar".into()],
+            &a,
+            Format::Tar,
+            2,
+            "secret",
+            &progress()
+        )
+        .is_err()
+    );
+    assert!(!a.exists());
+    Ok(())
+}
+#[test]
+fn auto_selects_format() {
+    let files = ["tests/hello.rar".into()];
+    assert_eq!(Format::Auto.resolve(&files, false), Format::Zip);
+    assert_eq!(Format::Auto.resolve(&files, true), Format::Seven);
+    assert_eq!(Format::Auto.resolve(&["tests".into()], false), Format::Tzst);
+}
+#[test]
+fn independent_7zip() -> Result<()> {
+    let Some(exe) = std::env::var_os("VSEM_7Z") else {
+        return Ok(());
+    };
+    let t = tempdir()?;
+    for f in [
+        Format::Zip,
+        Format::Seven,
+        Format::Tar,
+        Format::Tgz,
+        Format::Tzst,
+        Format::Zst,
+        Format::Gz,
+    ] {
+        let file = t.path().join(format!("sample.{}", f.suffix()));
+        let pass = if f.encrypted() { "test123" } else { "" };
+        create(&["tests/hello.rar".into()], &file, f, 3, pass, &progress())?;
+        let res = std::process::Command::new(&exe)
+            .args(["t", "-ptest123"])
+            .arg(&file)
+            .output()?;
+        assert!(
+            res.status.success(),
+            "{f:?}: {} {}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn actual_7zip_input_and_directory_compatibility() -> Result<()> {
+    let Some(exe) = std::env::var_os("VSEM_7Z") else {
+        return Ok(());
+    };
+    let t = tempdir()?;
+    let src = t.path().join("pack");
+    fs::create_dir_all(src.join("empty"))?;
+    fs::write(src.join("data.txt"), "пример\n".repeat(250))?;
+    fs::write(src.join("zero"), "")?;
+    for f in [Format::Zip, Format::Seven] {
+        let external = t.path().join(format!("external.{}", f.suffix()));
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(t.path()).args(["a", "-ptest123"]);
+        if f == Format::Zip {
+            cmd.arg("-mem=AES256");
+        } else {
+            cmd.arg("-mhe=on");
+        }
+        assert!(cmd.arg(&external).arg("pack").output()?.status.success());
+        let target = t.path().join(f.suffix());
+        extract(&external, "test123", &target, None, &progress())?;
+        assert_eq!(
+            fs::read(target.join("pack/data.txt"))?,
+            fs::read(src.join("data.txt"))?
+        );
+        assert!(target.join("pack/empty").is_dir());
+        let ours = t.path().join(format!("our.{}", f.suffix()));
+        create(
+            std::slice::from_ref(&src),
+            &ours,
+            f,
+            3,
+            "test123",
+            &progress(),
+        )?;
+        let unpacked = t.path().join(format!("from-ours-{}", f.suffix()));
+        fs::create_dir(&unpacked)?;
+        let res = std::process::Command::new(&exe)
+            .current_dir(&unpacked)
+            .args(["x", "-ptest123"])
+            .arg(&ours)
+            .output()?;
+        assert!(
+            res.status.success(),
+            "{f:?}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(
+            fs::read(unpacked.join("pack/data.txt"))?,
+            fs::read(src.join("data.txt"))?
+        );
+        assert!(unpacked.join("pack/empty").is_dir());
+        assert!(unpacked.join("pack/zero").is_file());
+    }
+    Ok(())
+}
+#[test]
+fn preview_cap_and_image() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("art.zip");
+    let img = Path::new("assets/app.png");
+    let big = t.path().join("big.dat");
+    fs::File::create(&big)?.set_len(MAX_PREVIEW + 1)?;
+    create(
+        &[img.to_path_buf(), big],
+        &a,
+        Format::Zip,
+        3,
+        "",
+        &progress(),
+    )?;
+    assert_eq!(preview(&a, "", "app.png", &progress())?, fs::read(img)?);
+    assert!(preview(&a, "", "big.dat", &progress()).is_err());
+    Ok(())
+}
+#[test]
+fn corrupted_zip_leaves_no_files() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("data.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&a)?);
+    z.start_file(
+        "hello.txt",
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )?;
+    z.write_all(b"payload")?;
+    z.finish()?;
+    let mut bytes = fs::read(&a)?;
+    let idx = bytes.windows(7).position(|w| w == b"payload").unwrap();
+    bytes[idx] ^= 1;
+    fs::write(&a, bytes)?;
+    let out = t.path().join("out");
+    assert!(extract(&a, "", &out, None, &progress()).is_err());
+    assert!(!out.exists());
+    Ok(())
+}
+#[test]
+fn compressed_rar_payload() -> Result<()> {
+    let path = Path::new("tests/compressed.rar");
+    assert_eq!(
+        preview(path, "", "hello.txt", &progress())?,
+        b"VSEM archive test\n".repeat(1024)
+    );
+    verify(path, "", &progress())?;
+    Ok(())
+}

@@ -1,0 +1,63 @@
+name: Test and package
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal -c rustfmt,clippy
+          rustup default 1.95.0
+          rustc -vV
+      - name: Static checks
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Archive and headless GUI tests
+        run: |
+          if [ "$RUNNER_OS" = Windows ] && command -v 7z >/dev/null; then export VSEM_7Z=7z; fi
+          cargo test --release --locked
+      - name: Build native macOS app
+        if: runner.os == 'macOS'
+        run: bash scripts/macos.sh
+      - name: Build Windows and Linux
+        if: runner.os != 'macOS'
+        run: |
+          cargo build --locked --release
+          mkdir -p dist/bundle
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cp README.md LICENSE dist/bundle/
+          python3 scripts/notices.py "$host" > dist/bundle/NOTICE.txt
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/vsem-winrar.exe dist/bundle/VSEM-WinRAR.exe
+            python3 -m zipfile -c dist/VSEM-WinRAR-Windows-x64.zip dist/bundle
+          else
+            cp target/release/vsem-winrar dist/bundle/
+            cp assets/app.png dist/bundle/
+            tar -C dist/bundle -czf dist/VSEM-WinRAR-Linux-x64.tar.gz .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VSEM-WinRAR-${{ matrix.os }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error

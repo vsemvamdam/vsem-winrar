@@ -1,0 +1,12 @@
+/target/
+/dist/
+.DS_Store
+Thumbs.db
+*.log
+.env*
+*.pfx
+*.p12
+*.key
+/CODEX-START.md
+/.idea/
+/.vscode/

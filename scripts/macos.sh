@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=12.0
+host=$(rustc -vV | sed -n 's/^host: //p')
+case "$host" in *-apple-darwin) ;; *) echo "Use a Mac with Xcode Command Line Tools"; exit 1 ;; esac
+cargo build --release --locked --target "$host"
+app="dist/VSEM WinRAR.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "target/$host/release/vsem-winrar" "$app/Contents/MacOS/vsem-winrar"
+mkdir -p dist/AppIcon.iconset
+for px in 16 32 128 256; do
+  sips -z "$px" "$px" assets/app.png --out "dist/AppIcon.iconset/icon_${px}x${px}.png" >/dev/null
+  if [ "$px" -lt 256 ]; then
+    sips -z "$((px*2))" "$((px*2))" assets/app.png --out "dist/AppIcon.iconset/icon_${px}x${px}@2x.png" >/dev/null
+  fi
+done
+iconutil -c icns dist/AppIcon.iconset -o "$app/Contents/Resources/AppIcon.icns"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>VSEM WinRAR</string>
+<key>CFBundleIdentifier</key><string>io.github.vsemvamdam.vsemwinrar</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleExecutable</key><string>vsem-winrar</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+cp LICENSE README.md "$app/Contents/Resources/"
+python3 scripts/notices.py "$host" > "$app/Contents/Resources/NOTICE.txt"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+ditto -c -k --keepParent "$app" "dist/VSEM-WinRAR-$host.zip"
