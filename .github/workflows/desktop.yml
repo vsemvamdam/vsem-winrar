@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-15, macos-15-intel]
+        os: [windows-latest, ubuntu-24.04, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -21,7 +21,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.95.0 --profile minimal -c rustfmt,clippy
@@ -58,7 +58,9 @@ jobs:
       - name: Check desktop startup on X11
         if: runner.os == 'Linux'
         run: |
-          if ! command -v xwininfo >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y x11-utils; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y x11-utils xvfb xauth libxkbcommon-x11-0 libgl1 libgl1-mesa-dri libegl1 libx11-xcb1 libxi6 libxcursor1 libxrandr2
+          export LIBGL_ALWAYS_SOFTWARE=1
           xvfb-run -a bash -e -c '
             target/release/vsem-winrar tests/hello.rar &
             app=$!
@@ -74,7 +76,7 @@ jobs:
             kill "$app"
             exit 1
           '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: VSEM-WinRAR-${{ matrix.os }}
           path: |
@@ -84,15 +86,15 @@ jobs:
   apple-silicon-fallback:
     name: Package Apple Silicon on Intel
     if: github.event_name != 'pull_request'
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
           rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-darwin
           rustup default 1.95.0
           bash scripts/macos.sh aarch64-apple-darwin
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: VSEM-WinRAR-Apple-Silicon-cross
           path: dist/VSEM-WinRAR-aarch64-apple-darwin.zip

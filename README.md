@@ -38,7 +38,7 @@ cargo run --release --locked
 
 - **Windows x64.** Нужны компоновщик MSVC и Windows SDK. В сборке из исходников откройте `target/release/vsem-winrar.exe`, в портативной версии — `VSEM-WinRAR.exe`. В «Настройках» можно добавить и убрать команды для текущего пользователя. В Windows 11 они могут находиться в «Показать дополнительные параметры». Перед переносом программы удалите пункты меню и добавьте их заново из нового расположения.
 - **macOS 12+ на Apple Silicon или Intel.** С Xcode Command Line Tools запустите `bash scripts/macos.sh`. В папке dist появится приложение для архитектуры текущего Mac с иконкой VSEM. Локальная подпись ad hoc не является нотарификацией Apple.
-- **Linux x64.** Запустите `./target/release/vsem-winrar`. Нужны графическая сессия X11 или Wayland, OpenGL и для диалогов выбора файлов рабочий XDG Desktop Portal. В переносимой сборке файл называется `vsem-winrar`.
+- **Linux x64.** Запустите `./target/release/vsem-winrar`. Нужны графическая сессия X11 или Wayland, OpenGL и для диалогов выбора файлов рабочий XDG Desktop Portal. Для Ubuntu 24.04 установите библиотеки командой `sudo apt-get install libxkbcommon-x11-0 libgl1 libgl1-mesa-dri libegl1 libx11-xcb1 libxi6 libxcursor1 libxrandr2 xdg-desktop-portal`. В переносимой сборке файл называется `vsem-winrar`.
 
 GitHub Actions настроен на тестирование и упаковку по платформам. При успешном запуске файлы доступны в разделе Artifacts соответствующего запуска. Наличие конфигурации само по себе не подтверждает прохождение тестов.
 
