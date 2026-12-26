@@ -399,3 +399,37 @@ fn zip_directory_with_payload_is_not_a_valid_folder() -> Result<()> {
     assert!(extract(&a, "", &t.path().join("unpacked"), None, &progress()).is_err());
     Ok(())
 }
+
+#[test]
+fn zip_names_without_utf8_flag() -> Result<()> {
+    let t = tempdir()?;
+    for (raw, expected) in [
+        ("Данные/Пример.txt".as_bytes(), "Данные/Пример.txt"),
+        (b"caf\x82.txt".as_slice(), "café.txt"),
+    ] {
+        let file = t.path().join("names.zip");
+        // macOS ditto stores UTF-8 without bit 11. Keep the CP437 fallback
+        // for older archives whose file names are not valid UTF-8.
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file(
+            "x".repeat(raw.len()),
+            zip::write::SimpleFileOptions::default(),
+        )?;
+        writer.write_all(b"ok")?;
+        let mut bytes = writer.finish()?.into_inner();
+        let central = bytes
+            .windows(4)
+            .position(|sig| sig == b"PK\x01\x02")
+            .unwrap();
+        for offset in [30, central + 46] {
+            bytes[offset..offset + raw.len()].copy_from_slice(raw);
+        }
+        fs::write(&file, bytes)?;
+        assert_eq!(inspect(&file, "", &progress())?[0].name, expected);
+        assert_eq!(preview(&file, "", expected, &progress())?, b"ok");
+        let out = t.path().join(format!("out-{}", raw.len()));
+        extract(&file, "", &out, Some(expected), &progress())?;
+        assert_eq!(fs::read(out.join(expected))?, b"ok");
+    }
+    Ok(())
+}

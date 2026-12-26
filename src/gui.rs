@@ -22,6 +22,11 @@ const HONEY: Color32 = Color32::from_rgb(255, 182, 89);
 const GREEN: Color32 = Color32::from_rgb(111, 218, 172);
 const BAD: Color32 = Color32::from_rgb(255, 136, 127);
 
+fn open_shortcut(ctx: &eg::Context) -> bool {
+    // Use modifiers at key-down even when Command was released before this frame.
+    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O))
+}
+
 fn size(n: u64) -> String {
     let mut x = n as f64;
     for unit in ["Б", "КБ", "МБ", "ГБ", "ТБ"] {
@@ -984,7 +989,7 @@ impl App {
             } else if !files.is_empty() {
                 self.add(ctx, files)
             }
-            if self.job.is_none() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+            if self.job.is_none() && open_shortcut(ctx) {
                 self.choose(ctx)
             }
         }
@@ -1124,6 +1129,28 @@ mod tests {
         let _ = ctx.run(raw, |c| app.draw(c));
         settle(ctx, app);
         assert!(!app.error, "{}", app.message);
+    }
+
+    #[test]
+    fn open_shortcut_uses_modifiers_at_key_down() {
+        for modifiers in [Modifiers::COMMAND, Modifiers::NONE] {
+            let ctx = eg::Context::default();
+            let input = RawInput {
+                modifiers: Modifiers::NONE,
+                events: vec![Event::Key {
+                    key: Key::O,
+                    physical_key: Some(Key::O),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                assert_eq!(open_shortcut(ctx), modifiers.command);
+                assert!(!open_shortcut(ctx));
+            });
+        }
     }
 
     #[test]

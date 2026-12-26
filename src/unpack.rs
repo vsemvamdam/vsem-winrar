@@ -155,7 +155,10 @@ impl<'a> Visit<'a> {
                     let e = {
                         let h = a.by_index_raw(i)?;
                         ensure!(!h.is_symlink(), "Ссылки ZIP не поддерживаются");
-                        Entry::new(h.name(), h.size(), h.is_dir())?
+                        // Some macOS writers omit the UTF-8 flag. zip already
+                        // applies Unicode Path overrides to the raw name.
+                        let name = std::str::from_utf8(h.name_raw()).unwrap_or_else(|_| h.name());
+                        Entry::new(name, h.size(), h.is_dir())?
                     };
                     if !self.needed(&e) || e.dir {
                         self.visit(e, &mut io::empty())?
