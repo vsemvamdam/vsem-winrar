@@ -3,6 +3,7 @@ use anyhow::{Context as _, Result};
 use eframe::egui::{self as eg, *};
 use rfd::FileDialog;
 use std::{
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{atomic::Ordering::Relaxed, mpsc},
@@ -114,7 +115,14 @@ fn folder_art(ui: &mut Ui) {
     );
 }
 
+struct Input {
+    path: PathBuf,
+    dir: bool,
+    hint: String,
+    prefer_tar: bool,
+}
 enum Output {
+    Added(Vec<Input>),
     List(Vec<Entry>),
     Saved(PathBuf, bool),
     Info(String),
@@ -134,17 +142,20 @@ struct Running {
 pub struct App {
     logo: TextureHandle,
     pack: bool,
-    inputs: Vec<PathBuf>,
+    inputs: Vec<Input>,
     archive: Option<PathBuf>,
+    archive_ready: bool,
     rows: Vec<Entry>,
     selected: Option<usize>,
     preview: Option<Preview>,
     search: String,
+    matches: Option<Vec<usize>>,
     format: Format,
     level: u32,
     password: Zeroizing<String>,
     read_password: Zeroizing<String>,
     result: Option<PathBuf>,
+    created: Option<PathBuf>,
     job: Option<Running>,
     message: String,
     error: bool,
@@ -186,15 +197,18 @@ impl App {
             pack: true,
             inputs: vec![],
             archive: None,
+            archive_ready: false,
             rows: vec![],
             selected: None,
             preview: None,
             search: String::new(),
+            matches: None,
             format: Format::Auto,
             level: 5,
             password: Default::default(),
             read_password: Default::default(),
             result: None,
+            created: None,
             job: None,
             message: "Готово к работе".into(),
             error: false,
@@ -218,8 +232,8 @@ impl App {
         {
             app.pending_extract = flag == "--extract";
             app.open(ctx, paths.remove(0));
-        } else {
-            app.inputs = paths
+        } else if !paths.is_empty() {
+            app.add(ctx, paths);
         }
         app
     }
@@ -233,6 +247,7 @@ impl App {
             return;
         }
         self.result = None;
+        self.created = None;
         self.error = false;
         let (tx, rx) = mpsc::channel();
         let p = Progress::default();
@@ -260,18 +275,28 @@ impl App {
             Err(_) => Err(anyhow::anyhow!("Обработка прервана")),
         };
         let duration = job.start.elapsed().as_secs_f32();
+        let cancelled = job.p.cancelled.load(Relaxed);
         self.job = None;
         match res {
+            Ok(Output::Added(files)) => {
+                self.inputs.extend(files);
+                self.message = format!("Выбрано объектов  ·  {}", self.inputs.len());
+            }
             Err(e) => {
-                self.error = true;
-                self.message = format!("{e:#}");
+                self.pending_extract = false;
+                self.error = !cancelled;
+                self.message = if cancelled {
+                    "Операция отменена".into()
+                } else {
+                    format!("Ошибка: {e:#}")
+                };
             }
             Ok(Output::List(rows)) => {
+                self.archive_ready = true;
                 self.total_size = rows.iter().filter_map(|s| s.size).sum();
                 self.message = format!("Архив открыт  ·  {} объектов", rows.len());
                 self.rows = rows;
-                if self.pending_extract {
-                    self.pending_extract = false;
+                if std::mem::take(&mut self.pending_extract) && !cancelled {
                     self.unpack(ctx, false, true)
                 }
             }
@@ -292,6 +317,7 @@ impl App {
                 );
                 if is_pack {
                     self.password.zeroize();
+                    self.created = Some(path);
                 }
             }
             Ok(Output::Info(s)) => self.message = s,
@@ -310,13 +336,18 @@ impl App {
         }
     }
     fn open(&mut self, ctx: &eg::Context, path: PathBuf) {
+        if self.job.is_some() {
+            return;
+        }
         if self.archive.as_ref() != Some(&path) {
             self.read_password.zeroize()
         }
         self.pack = false;
+        self.archive_ready = false;
         self.archive = Some(path.clone());
         self.rows.clear();
         self.search.clear();
+        self.matches = None;
         self.selected = None;
         self.preview = None;
         self.total_size = 0;
@@ -340,6 +371,9 @@ impl App {
         }
     }
     fn unpack(&mut self, ctx: &eg::Context, one: bool, beside: bool) {
+        if !self.archive_ready {
+            return;
+        }
         let Some(path) = self.archive.clone() else {
             return;
         };
@@ -351,7 +385,6 @@ impl App {
                 .pick_folder()
         };
         let Some(base) = base else { return };
-        let dest = target(&base, &path);
         let item = if one {
             let Some(i) = self.selected else { return };
             Some(self.rows[i].name.clone())
@@ -360,6 +393,7 @@ impl App {
         };
         let pw = self.read_password.clone();
         self.start(ctx, "Извлекаю", move |p| {
+            let dest = target(&base, &path);
             core::extract(&path, &pw, &dest, item.as_deref(), p)?;
             Ok(Output::Saved(dest, false))
         })
@@ -409,17 +443,22 @@ impl App {
         })
     }
     fn resolved(&self) -> Format {
-        self.format.resolve(&self.inputs, !self.password.is_empty())
+        match self.format {
+            Format::Auto if !self.password.is_empty() => Format::Seven,
+            Format::Auto if self.inputs.iter().any(|p| p.prefer_tar) => Format::Tzst,
+            Format::Auto => Format::Zip,
+            other => other,
+        }
     }
     fn save(&mut self, ctx: &eg::Context) {
         if self.inputs.is_empty() {
             return;
         }
         let format = self.resolved();
-        let first = &self.inputs[0];
+        let first = &self.inputs[0].path;
         let file = if self.inputs.len() > 1 {
             "Archive".to_string()
-        } else if matches!(format, Format::Zst | Format::Gz) || first.is_dir() {
+        } else if matches!(format, Format::Zst | Format::Gz) || self.inputs[0].dir {
             name(first)
         } else {
             stem(first)
@@ -438,7 +477,7 @@ impl App {
                 s.push(format!(".{}", format.suffix()));
                 out = PathBuf::from(s);
             }
-            let paths = self.inputs.clone();
+            let paths: Vec<_> = self.inputs.iter().map(|input| input.path.clone()).collect();
             let level = self.level;
             let pw = self.password.clone();
             self.start(ctx, "Создаю архив", move |p| {
@@ -447,13 +486,43 @@ impl App {
             })
         }
     }
-    fn add(&mut self, paths: Vec<PathBuf>) {
-        for path in paths {
-            if !self.inputs.contains(&path) {
-                self.inputs.push(path)
-            }
-        }
+    fn add(&mut self, ctx: &eg::Context, paths: Vec<PathBuf>) {
         self.pack = true;
+        let mut seen: HashSet<_> = self.inputs.iter().map(|i| i.path.clone()).collect();
+        self.start(
+            ctx,
+            "Читаю сведения о файлах",
+            move |p| {
+                let mut inputs = Vec::new();
+                for path in paths {
+                    p.check()?;
+                    if !seen.insert(path.clone()) {
+                        continue;
+                    }
+                    let meta = path
+                        .symlink_metadata()
+                        .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
+                    anyhow::ensure!(
+                        meta.is_file() || meta.is_dir(),
+                        "Ссылка или специальный файл: {}",
+                        path.display()
+                    );
+                    let dir = meta.is_dir();
+                    inputs.push(Input {
+                        prefer_tar: core::prefers_tar_zst(&path, &meta),
+                        hint: if dir {
+                            "Папка".into()
+                        } else {
+                            size(meta.len())
+                        },
+                        path,
+                        dir,
+                    });
+                }
+                p.check()?;
+                Ok(Output::Added(inputs))
+            },
+        )
     }
     fn top(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -466,7 +535,7 @@ impl App {
             }
             if action(ui, "Открыть", 112., !self.pack) {
                 self.pack = false;
-                if self.archive.is_none() {
+                if self.archive.is_none() || !self.archive_ready {
                     self.choose(ui.ctx())
                 }
             }
@@ -503,12 +572,12 @@ impl App {
                     if action(ui, "+  Файлы", 118., true)
                         && let Some(v) = FileDialog::new().pick_files()
                     {
-                        self.add(v)
+                        self.add(ui.ctx(), v)
                     }
                     if action(ui, "+  Папка", 118., false)
                         && let Some(p) = FileDialog::new().pick_folder()
                     {
-                        self.add(vec![p])
+                        self.add(ui.ctx(), vec![p])
                     }
                 });
             });
@@ -517,12 +586,12 @@ impl App {
                 if action(ui, "+  Файлы", 105., false)
                     && let Some(v) = FileDialog::new().pick_files()
                 {
-                    self.add(v)
+                    self.add(ui.ctx(), v)
                 }
                 if action(ui, "+  Папка", 105., false)
                     && let Some(p) = FileDialog::new().pick_folder()
                 {
-                    self.add(vec![p])
+                    self.add(ui.ctx(), vec![p])
                 }
                 label(ui, &format!("Выбрано  ·  {}", self.inputs.len()));
             });
@@ -534,14 +603,9 @@ impl App {
                 self.inputs.len(),
                 |ui, range| {
                     for i in range {
-                        let path = &self.inputs[i];
+                        let input = &self.inputs[i];
+                        let path = &input.path;
                         ui.horizontal(|ui| {
-                            let meta = path.metadata().ok();
-                            let hint = match meta {
-                                Some(m) if m.is_dir() => "Папка".into(),
-                                Some(m) => size(m.len()),
-                                None => "Нет файла".into(),
-                            };
                             ui.add_sized(
                                 [ui.available_width() - 146., 34.],
                                 Label::new(name(path)).truncate().halign(Align::Min),
@@ -551,7 +615,7 @@ impl App {
                                 if ui.button(" × ").clicked() {
                                     remove = Some(i)
                                 }
-                                label(ui, &hint);
+                                label(ui, &input.hint);
                             });
                         });
                     }
@@ -604,6 +668,9 @@ impl App {
             });
         }
         let fmt = self.resolved();
+        let invalid_stream = matches!(fmt, Format::Gz | Format::Zst)
+            && !self.inputs.is_empty()
+            && (self.inputs.len() != 1 || self.inputs[0].dir);
         let explanation = match fmt {
             Format::Gz | Format::Zst => "Один файл, имя берётся из названия архива",
             Format::Tar => "Объединить файлы без сжатия",
@@ -612,7 +679,14 @@ impl App {
             Format::Tzst => "TAR.ZST  ·  быстрое сжатие папок",
             _ => "ZIP  ·  для обмена между устройствами",
         };
-        label(ui, explanation);
+        if invalid_stream {
+            ui.colored_label(
+                BAD,
+                "Для папки или нескольких файлов выберите TAR.GZ или TAR.ZST",
+            );
+        } else {
+            label(ui, explanation);
+        }
         ui.add_space(4.);
         ui.separator();
         ui.horizontal(|ui| {
@@ -657,8 +731,9 @@ impl App {
             label(ui, "Для шифрования выберите ZIP или 7Z")
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            let can =
-                !self.inputs.is_empty() && (self.password.is_empty() || self.format.encrypted());
+            let can = !invalid_stream
+                && !self.inputs.is_empty()
+                && (self.password.is_empty() || self.format.encrypted());
             ui.add_enabled_ui(can, |ui| {
                 if action(ui, "Создать архив", ui.available_width(), true) {
                     self.save(ui.ctx())
@@ -693,32 +768,48 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            ui.add_sized(
-                [ui.available_width() - 135., 32.],
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Поиск по имени или пути")
-                    .margin(7),
-            );
+            if ui
+                .add_sized(
+                    [ui.available_width() - 135., 32.],
+                    TextEdit::singleline(&mut self.search)
+                        .hint_text("Поиск по имени или пути")
+                        .margin(7),
+                )
+                .changed()
+            {
+                let term = self.search.to_lowercase();
+                self.matches = (!term.is_empty()).then(|| {
+                    self.rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.name.to_lowercase().contains(&term))
+                        .map(|(i, _)| i)
+                        .collect()
+                });
+            }
             label(
                 ui,
                 &format!("{}  ·  {}", self.rows.len(), size(self.total_size)),
             );
         });
         ui.separator();
-        let term = self.search.to_lowercase();
-        let hits: Vec<_> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| term.is_empty() || r.name.to_lowercase().contains(&term))
-            .map(|(i, _)| i)
-            .collect();
+        let count = self.matches.as_ref().map_or(self.rows.len(), Vec::len);
+        if count == 0 && self.archive_ready {
+            label(
+                ui,
+                if self.rows.is_empty() {
+                    "В архиве нет файлов"
+                } else {
+                    "Совпадений нет"
+                },
+            );
+        }
         let mut pick = None;
         ScrollArea::vertical()
             .id_salt("files")
-            .show_rows(ui, 32., hits.len(), |ui, range| {
+            .show_rows(ui, 32., count, |ui, range| {
                 for n in range {
-                    let i = hits[n];
+                    let i = self.matches.as_ref().map_or(n, |hits| hits[n]);
                     let e = &self.rows[i];
                     let text = RichText::new(&e.name).color(if e.dir { HONEY } else { INK });
                     ui.horizontal(|ui| {
@@ -769,19 +860,36 @@ impl App {
         });
         ui.separator();
         let height = (ui.available_height() - 135.).max(95.);
-        ui.allocate_ui(vec2(ui.available_width(),height),|ui|{
-            match &self.preview{
-                Some(Preview::Picture(im))=>{ui.add(Image::new(im).max_size(vec2(ui.available_width(),height)).shrink_to_fit());},
-                Some(Preview::Text(t))=>{ScrollArea::vertical().max_height(height).show(ui,|ui|{ui.add(Label::new(RichText::new(t).monospace().size(13.)).wrap());});},
-                None=>{
-                    let help=if self.selected.is_some_and(|i|self.rows[i].dir){"Выбрана папка"}
-                    else if self.selected.is_some(){"Файл больше 8 МБ или недоступен для просмотра"}
-                    else{"Выберите файл слева. Текст и изображения до 8 МБ можно посмотреть без извлечения на диск."};
-                    label(ui,help);
+        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            match &self.preview {
+                Some(Preview::Picture(im)) => {
+                    ui.add(Image::new(im).max_size(vec2(ui.available_width(), height)).shrink_to_fit());
+                }
+                Some(Preview::Text(t)) => {
+                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                        ui.add(Label::new(RichText::new(t).monospace().size(13.)).wrap());
+                    });
+                }
+                None => {
+                    let help = if !self.archive_ready && self.job.is_none() {
+                        "Архив не открыт. Проверьте файл и пароль, затем нажмите «Открыть»."
+                    } else if self.selected.is_some_and(|i| self.rows[i].dir) {
+                        "Выбрана папка"
+                    } else if self.selected.is_some() && self.job.is_some() {
+                        "Загружаю предпросмотр…"
+                    } else if self.selected.is_some() {
+                        "Файл больше 8 МБ или недоступен для просмотра"
+                    } else {
+                        "Выберите файл слева. Текст и изображения до 8 МБ можно посмотреть без извлечения на диск."
+                    };
+                    label(ui, help);
                 }
             }
         });
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            if !self.archive_ready {
+                ui.disable();
+            }
             if action(ui, "Извлечь всё в папку…", ui.available_width(), true) {
                 self.unpack(ui.ctx(), false, false)
             }
@@ -822,7 +930,7 @@ impl App {
             });
         } else {
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 158.;
+                let w = ui.available_width() - if self.created.is_some() { 315. } else { 158. };
                 ui.add_sized(
                     [w, 30.],
                     Label::new(RichText::new(&self.message).color(if self.error {
@@ -841,6 +949,12 @@ impl App {
                         {
                             self.error = true;
                             self.message = e.to_string()
+                        }
+                        if let Some(path) = self.created.clone()
+                            && ui.button("Открыть архив").clicked()
+                        {
+                            self.read_password.zeroize();
+                            self.open(ui.ctx(), path);
                         }
                     } else {
                         label(ui, &format!("VSEM   /   v{}", env!("CARGO_PKG_VERSION")));
@@ -868,9 +982,9 @@ impl App {
                 self.pending_extract = false;
                 self.open(ctx, files[0].clone())
             } else if !files.is_empty() {
-                self.add(files)
+                self.add(ctx, files)
             }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
+            if self.job.is_none() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
                 self.choose(ctx)
             }
         }
@@ -880,6 +994,7 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             job.p.cancelled.store(true, Relaxed);
         }
+        let busy = self.job.is_some();
         TopBottomPanel::top("top")
             .frame(
                 Frame::new()
@@ -977,22 +1092,103 @@ mod tests {
             assert!(app.pack);
         }
         app.open(&ctx, "tests/hello.rar".into());
-        let wait = |app: &mut App| {
-            let start = Instant::now();
-            while app.job.is_some() {
-                std::thread::sleep(Duration::from_millis(5));
-                render(&ctx, app, 1080., 710.);
-                assert!(start.elapsed().as_secs() < 10);
-            }
-            assert!(!app.error, "{}", app.message);
-        };
-        wait(&mut app);
+        settle(&ctx, &mut app);
+        assert!(!app.error, "{}", app.message);
         assert!(!app.pack);
         assert_eq!(app.rows.len(), 1);
         app.show_file(&ctx, 0);
-        wait(&mut app);
+        settle(&ctx, &mut app);
         assert!(matches!(app.preview,Some(Preview::Text(ref s)) if s=="VSEM archive test\n"));
     }
+    fn settle(ctx: &eg::Context, app: &mut App) {
+        let start = Instant::now();
+        while app.job.is_some() {
+            std::thread::sleep(Duration::from_millis(5));
+            render(ctx, app, 880., 610.);
+            assert!(start.elapsed().as_secs() < 20, "{}", app.message);
+        }
+    }
+
+    fn drop_files(ctx: &eg::Context, app: &mut App, paths: &[PathBuf]) {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880., 610.))),
+            dropped_files: paths
+                .iter()
+                .map(|path| eg::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| app.draw(c));
+        settle(ctx, app);
+        assert!(!app.error, "{}", app.message);
+    }
+
+    #[test]
+    fn dropped_inputs_and_picture_preview() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let image = t.path().join("Картинка.png");
+        std::fs::copy("assets/app.png", &image)?;
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        drop_files(&ctx, &mut app, &[image.clone(), image.clone()]);
+        assert_eq!(app.inputs.len(), 1);
+        assert_eq!(app.resolved(), Format::Zip);
+        drop_files(&ctx, &mut app, &[t.path().to_path_buf()]);
+        assert_eq!(app.inputs.len(), 2);
+        assert_eq!(app.resolved(), Format::Tzst);
+        app.password.push_str("test");
+        assert_eq!(app.resolved(), Format::Seven);
+        app.inputs.clear();
+        let path = t.path().join("Мой архив.zip");
+        core::create(&[image], &path, Format::Zip, 1, "", &Progress::default())?;
+        drop_files(&ctx, &mut app, &[path]);
+        assert!(app.archive_ready && !app.pack);
+        assert_eq!(app.rows[0].name, "Картинка.png");
+        app.show_file(&ctx, 0);
+        settle(&ctx, &mut app);
+        assert!(matches!(app.preview, Some(Preview::Picture(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_open_clears_pending_extraction_and_allows_retry() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let path = t.path().join("data.tar");
+        std::fs::write(&path, [])?;
+        let ctx = eg::Context::default();
+        let mut app = App::new(
+            &ctx,
+            vec!["--extract".into(), path.clone().into_os_string()],
+        );
+        settle(&ctx, &mut app);
+        assert!(app.error && !app.archive_ready && !app.pending_extract);
+        assert!(!t.path().join("data").exists());
+        std::fs::write(&path, [0; 1024])?;
+        app.open(&ctx, path);
+        settle(&ctx, &mut app);
+        assert!(app.archive_ready && !app.error);
+        assert!(!t.path().join("data").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_job_resets_ui_and_does_not_start_extraction() {
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        app.pending_extract = true;
+        app.start(&ctx, "Тест", |p| {
+            p.cancelled.store(true, Relaxed);
+            p.check()?;
+            unreachable!()
+        });
+        settle(&ctx, &mut app);
+        assert!(!app.error && !app.pending_extract);
+        assert_eq!(app.message, "Операция отменена");
+    }
+
     #[test]
     fn new_folder_does_not_replace_an_existing_one() {
         let t = tempfile::tempdir().unwrap();

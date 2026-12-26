@@ -94,18 +94,18 @@ impl Format {
         if password {
             return Self::Seven;
         }
-        if paths.iter().any(|p| p.is_dir())
-            || paths
-                .iter()
-                .filter(|p| !compressed(p))
-                .filter_map(|p| fs::metadata(p).ok())
-                .any(|m| m.len() >= 32 << 20)
+        if paths
+            .iter()
+            .any(|p| fs::metadata(p).is_ok_and(|m| prefers_tar_zst(p, &m)))
         {
             Self::Tzst
         } else {
             Self::Zip
         }
     }
+}
+pub fn prefers_tar_zst(path: &Path, meta: &fs::Metadata) -> bool {
+    meta.is_dir() || (meta.len() >= 32 << 20 && !compressed(path))
 }
 pub fn compressed(p: &Path) -> bool {
     matches!(
@@ -148,7 +148,7 @@ pub struct Progress {
     pub cancelled: Arc<AtomicBool>,
 }
 impl Progress {
-    fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<()> {
         if self.cancelled.load(Relaxed) {
             return Err(io::Error::other("Операция отменена"));
         }
@@ -471,6 +471,7 @@ pub fn create(
     }
     p.check()?;
     tmp.as_file().sync_all()?;
+    p.check()?;
     tmp.persist_noclobber(dest)?;
     Ok(())
 }

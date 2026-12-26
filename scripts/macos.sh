@@ -18,18 +18,23 @@ else
   binary="target/$target/release/vsem-winrar"
 fi
 lipo "$binary" -verify_arch "$arch"
-app="dist/VSEM WinRAR.app"
+# File providers may add FinderInfo to a .app in a synchronised project.
+# Sign a clean bundle outside the project and package it before copying it back.
+stage=$(mktemp -d "${TMPDIR:-/tmp}/vsem-macos.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+app="$stage/VSEM WinRAR.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$binary" "$app/Contents/MacOS/vsem-winrar"
-mkdir -p dist/AppIcon.iconset
+cp -X "$binary" "$app/Contents/MacOS/vsem-winrar"
+mkdir -p dist "$stage/AppIcon.iconset"
 for px in 16 32 128 256; do
-  sips -z "$px" "$px" assets/app.png --out "dist/AppIcon.iconset/icon_${px}x${px}.png" >/dev/null
+  sips -z "$px" "$px" assets/app.png --out "$stage/AppIcon.iconset/icon_${px}x${px}.png" >/dev/null
   if [ "$px" -lt 256 ]; then
-    sips -z "$((px*2))" "$((px*2))" assets/app.png --out "dist/AppIcon.iconset/icon_${px}x${px}@2x.png" >/dev/null
+    sips -z "$((px*2))" "$((px*2))" assets/app.png --out "$stage/AppIcon.iconset/icon_${px}x${px}@2x.png" >/dev/null
   fi
 done
-iconutil -c icns dist/AppIcon.iconset -o "$app/Contents/Resources/AppIcon.icns"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+iconutil -c icns "$stage/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+version=$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -37,16 +42,22 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.github.vsemvamdam.vsemwinrar</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>vsem-winrar</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleDevelopmentRegion</key><string>ru</string>
+<key>CFBundleLocalizations</key><array><string>ru</string></array>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 </dict></plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-cp LICENSE README.md "$app/Contents/Resources/"
+cp -X LICENSE README.md "$app/Contents/Resources/"
 python3 scripts/notices.py "$target" > "$app/Contents/Resources/NOTICE.txt"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" "dist/VSEM-WinRAR-$target.zip"
+zipfile="dist/VSEM-WinRAR-$target.zip"
+ditto -c -k --norsrc --keepParent "$app" "$zipfile"
+ditto -x -k "$zipfile" "$stage/check"
+codesign --verify --strict "$stage/check/VSEM WinRAR.app"
+ditto --norsrc "$app" "dist/VSEM WinRAR.app"

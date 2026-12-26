@@ -8,6 +8,7 @@ pub struct Entry {
 }
 impl Entry {
     fn new(name: &str, size: u64, dir: bool) -> Result<Self> {
+        ensure!(!dir || size == 0, "Папка содержит данные файла: {name:?}");
         Ok(Self {
             name: safe(name)?,
             size: Some(size),
@@ -50,6 +51,9 @@ impl<'a> Visit<'a> {
         }
     }
     fn visit(&mut self, entry: Entry, src: &mut dyn Read) -> Result<()> {
+        self.visit_stream(entry, &mut Meter(src, self.progress))
+    }
+    fn visit_stream(&mut self, entry: Entry, src: &mut dyn Read) -> Result<()> {
         self.progress.check()?;
         ensure!(self.rows.len() < MAX_ITEMS, "Слишком много объектов");
         ensure!(
@@ -65,15 +69,17 @@ impl<'a> Visit<'a> {
         self.count += entry.size.unwrap_or(0);
         if self.needed(&entry) {
             self.hit = true;
-            let mut r = Meter(src, self.progress);
             let mut copy = |out: &mut dyn Write, cap: u64| -> Result<()> {
                 ensure!(
                     entry.size.unwrap_or(0) <= cap,
                     "Размер файла превышает лимит"
                 );
-                let len = io::copy(&mut r.by_ref().take(cap + 1), out)?;
+                // Read one extra byte to check EOF and the codec's integrity trailer.
+                let mut limited = (&mut *src).take(entry.size.unwrap_or(cap) + 1);
+                let len = io::copy(&mut limited, out)?;
+                ensure!(len <= cap, "Размер файла превышает лимит");
                 ensure!(
-                    len <= cap && entry.size.is_none_or(|n| n == len),
+                    entry.size.is_none_or(|n| n == len),
                     "Размер файла не совпадает с заголовком: {}",
                     entry.name
                 );
@@ -118,19 +124,32 @@ impl<'a> Visit<'a> {
                 continue;
             }
             let e = Entry::new(name, item.size(), ty.is_dir())?;
-            self.visit(e, &mut item)?;
+            // The outer meter already includes the contents and padding.
+            self.visit_stream(e, &mut item)?;
         }
         let mut stream = a.into_inner();
+        // tar::Archive stops at the first zero block, or at EOF even if the
+        // archive was cut off exactly between records. Require the second block.
+        let mut end = [0; 512];
+        stream
+            .read_exact(&mut end)
+            .context("Архив TAR оборван: нет конца архива")?;
+        ensure!(end == [0; 512], "Повреждён конец архива TAR");
         io::copy(&mut stream, &mut io::sink())?;
         ensure!(stream.limit() > 0, "Превышен лимит TAR");
         Ok(())
     }
     fn run(&mut self, path: &Path, pwd: &str) -> Result<()> {
-        let file = BufReader::with_capacity(128 << 10, File::open(path)?);
+        self.progress.check()?;
+        let file = BufReader::with_capacity(
+            128 << 10,
+            File::open(path).context("Не удалось открыть файл архива")?,
+        );
+        ensure!(file.get_ref().metadata()?.len() > 0, "Файл архива пуст");
         let format = Format::detect(path)?;
         match format {
             Format::Zip => {
-                let mut a = ZipArchive::new(file)?;
+                let mut a = ZipArchive::new(file).context("Не удалось прочитать ZIP")?;
                 ensure!(a.len() <= MAX_ITEMS, "Слишком много файлов");
                 for i in 0..a.len() {
                     let e = {
@@ -152,8 +171,12 @@ impl<'a> Visit<'a> {
                 }
             }
             Format::Seven => {
-                let mut a = sz::ArchiveReader::new(file, pwd.into())
+                let mut a = sz::ArchiveReader::new_with_memory_limit(file, pwd.into(), 512 * 1024)
                     .context("Не удалось открыть 7z. Проверьте пароль")?;
+                ensure!(
+                    a.archive().files.len() <= MAX_ITEMS,
+                    "Слишком много объектов"
+                );
                 let row = |h: &sz::ArchiveEntry| -> Result<Entry> {
                     ensure!(!h.is_anti_item(), "Удаляющие записи 7z не поддерживаются");
                     Entry::new(h.name(), h.size(), h.is_directory())
@@ -183,7 +206,10 @@ impl<'a> Visit<'a> {
                 let mut opt = rars::ArchiveReadOptions::default();
                 opt.password = (!pwd.is_empty()).then_some(pwd.as_bytes());
                 opt.max_header_count = Some(MAX_ITEMS as u64 + 64);
-                let a = rars::ArchiveReader::read_reader_with_options(file, opt)?;
+                opt.max_header_bytes = Some(256 << 20);
+                opt.rar50_dictionary_size_limit = Some(512 << 20);
+                let a = rars::ArchiveReader::read_reader_with_options(file, opt)
+                    .context("Не удалось открыть RAR. Проверьте архив и пароль")?;
                 for (i, h) in a.members().enumerate() {
                     let m = h.meta;
                     ensure!(
@@ -202,9 +228,13 @@ impl<'a> Visit<'a> {
                     }
                 }
             }
-            Format::Tar => self.tar(file)?,
-            Format::Tgz => self.tar(MultiGzDecoder::new(file))?,
-            Format::Tzst => self.tar(zstd::Decoder::new(file)?)?,
+            Format::Tar => self.tar(file).context("Ошибка чтения TAR")?,
+            Format::Tgz => self
+                .tar(MultiGzDecoder::new(file))
+                .context("Ошибка чтения TAR.GZ")?,
+            Format::Tzst => self
+                .tar(zstd::Decoder::new(file)?)
+                .context("Ошибка чтения TAR.ZST")?,
             Format::Gz | Format::Zst => {
                 let name = path
                     .file_stem()
@@ -258,6 +288,7 @@ impl Drop for NewDir<'_> {
     }
 }
 pub fn extract(path: &Path, pwd: &str, dir: &Path, only: Option<&str>, p: &Progress) -> Result<()> {
+    p.check()?;
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {

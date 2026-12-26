@@ -332,3 +332,70 @@ fn compressed_rar_payload() -> Result<()> {
     verify(path, "", &progress())?;
     Ok(())
 }
+
+#[test]
+fn tar_requires_complete_end_marker_and_valid_stream() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("broken.tar");
+    let dest = t.path().join("out");
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(3);
+    header.set_mode(0o644);
+    tar.append_data(&mut header, "note.txt", b"abc".as_slice())?;
+    let bytes = tar.into_inner()?;
+    for cut in [0, 512, 515, 1024, 1536, bytes.len() - 1] {
+        fs::write(&a, &bytes[..cut])?;
+        assert!(verify(&a, "", &progress()).is_err(), "length {cut}");
+        assert!(inspect(&a, "", &progress()).is_err());
+        assert!(extract(&a, "", &dest, None, &progress()).is_err());
+        assert!(!dest.exists());
+    }
+    fs::write(&a, &bytes)?;
+    let p = progress();
+    verify(&a, "", &p)?;
+    assert_eq!(p.done.load(Ordering::Relaxed), bytes.len() as u64);
+    fs::write(&a, [0; 1024])?;
+    assert!(inspect(&a, "", &progress())?.is_empty());
+    verify(&a, "", &progress())?;
+    for f in [Format::Tgz, Format::Tzst] {
+        let out = t.path().join(format!("test.{}", f.suffix()));
+        create(std::slice::from_ref(&a), &out, f, 3, "", &progress())?;
+        let file = fs::OpenOptions::new().write(true).open(&out)?;
+        file.set_len(file.metadata()?.len() - 1)?;
+        assert!(verify(&out, "", &progress()).is_err());
+        assert!(extract(&out, "", &dest, None, &progress()).is_err());
+        assert!(!dest.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn large_preview_error_and_cancel_leave_no_partial_output() -> Result<()> {
+    let t = tempdir()?;
+    let src = t.path().join("data.txt");
+    let out = t.path().join("data.txt.gz");
+    let dest = t.path().join("out");
+    fs::File::create(&src)?.set_len(MAX_PREVIEW + 1)?;
+    create(&[src], &out, Format::Gz, 1, "", &progress())?;
+    let err = preview(&out, "", "data.txt", &progress()).unwrap_err();
+    assert!(err.to_string().contains("лимит"), "{err}");
+    let p = progress();
+    p.cancelled.store(true, Ordering::Relaxed);
+    assert!(extract(&out, "", &dest, None, &p).is_err());
+    assert!(!dest.exists());
+    Ok(())
+}
+
+#[test]
+fn zip_directory_with_payload_is_not_a_valid_folder() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("directory.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&a)?);
+    z.start_file("directory/", zip::write::SimpleFileOptions::default())?;
+    z.write_all(b"content")?;
+    z.finish()?;
+    assert!(verify(&a, "", &progress()).is_err());
+    assert!(extract(&a, "", &t.path().join("unpacked"), None, &progress()).is_err());
+    Ok(())
+}
