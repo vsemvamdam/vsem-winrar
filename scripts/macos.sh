@@ -4,10 +4,23 @@ cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=12.0
 host=$(rustc -vV | sed -n 's/^host: //p')
 case "$host" in *-apple-darwin) ;; *) echo "Use a Mac with Xcode Command Line Tools"; exit 1 ;; esac
-cargo build --release --locked --target "$host"
+target=${1:-$host}
+case "$target" in
+  aarch64-apple-darwin) arch=arm64 ;;
+  x86_64-apple-darwin) arch=x86_64 ;;
+  *) echo "Unsupported macOS target"; exit 1 ;;
+esac
+if [ "$host" = "$target" ]; then
+  cargo build --release --locked
+  binary=target/release/vsem-winrar
+else
+  cargo build --release --locked --target "$target"
+  binary="target/$target/release/vsem-winrar"
+fi
+lipo "$binary" -verify_arch "$arch"
 app="dist/VSEM WinRAR.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "target/$host/release/vsem-winrar" "$app/Contents/MacOS/vsem-winrar"
+cp "$binary" "$app/Contents/MacOS/vsem-winrar"
 mkdir -p dist/AppIcon.iconset
 for px in 16 32 128 256; do
   sips -z "$px" "$px" assets/app.png --out "dist/AppIcon.iconset/icon_${px}x${px}.png" >/dev/null
@@ -33,7 +46,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 cp LICENSE README.md "$app/Contents/Resources/"
-python3 scripts/notices.py "$host" > "$app/Contents/Resources/NOTICE.txt"
+python3 scripts/notices.py "$target" > "$app/Contents/Resources/NOTICE.txt"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" "dist/VSEM-WinRAR-$host.zip"
+ditto -c -k --keepParent "$app" "dist/VSEM-WinRAR-$target.zip"

@@ -11,11 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-latest, macos-15-intel]
+        os: [windows-latest, ubuntu-24.04, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     defaults:
       run:
         shell: bash
@@ -54,10 +55,45 @@ jobs:
             cp assets/app.png dist/bundle/
             tar -C dist/bundle -czf dist/VSEM-WinRAR-Linux-x64.tar.gz .
           fi
+      - name: Check desktop startup on X11
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v xwininfo >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y x11-utils; fi
+          xvfb-run -a bash -e -c '
+            target/release/vsem-winrar tests/hello.rar &
+            app=$!
+            for n in {1..30}; do
+              if xwininfo -root -tree | grep -q "VSEM WinRAR"; then
+                echo "VSEM WinRAR window opened"
+                kill "$app"
+                exit 0
+              fi
+              kill -0 "$app"
+              sleep 1
+            done
+            kill "$app"
+            exit 1
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: VSEM-WinRAR-${{ matrix.os }}
           path: |
             dist/*.zip
             dist/*.tar.gz
+          if-no-files-found: error
+  apple-silicon-fallback:
+    name: Package Apple Silicon on Intel
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.95.0
+          bash scripts/macos.sh aarch64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VSEM-WinRAR-Apple-Silicon-cross
+          path: dist/VSEM-WinRAR-aarch64-apple-darwin.zip
           if-no-files-found: error
