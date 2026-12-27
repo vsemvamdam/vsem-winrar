@@ -21,6 +21,37 @@ const INK: Color32 = Color32::from_rgb(244, 242, 235);
 const HONEY: Color32 = Color32::from_rgb(255, 182, 89);
 const GREEN: Color32 = Color32::from_rgb(111, 218, 172);
 const BAD: Color32 = Color32::from_rgb(255, 136, 127);
+const READ_KEY: &str = "archive-password";
+const WRITE_KEY: &str = "create-password";
+
+fn forget_field(ctx: &eg::Context, key: &str, value: &mut Zeroizing<String>) {
+    value.zeroize();
+    TextEdit::store_state(ctx, Id::new(key), Default::default());
+}
+
+fn password_field(
+    ui: &mut Ui,
+    key: &str,
+    value: &mut Zeroizing<String>,
+    width: f32,
+    hint: &str,
+) -> Response {
+    let id = Id::new(key);
+    let response = ui.add_sized(
+        [width, 34.],
+        TextEdit::singleline(&mut **value)
+            .id(id)
+            .password(true)
+            .hint_text(hint)
+            .margin(8),
+    );
+    // Masking blocks copying but the editor still tracks undo snapshots.
+    if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
+        state.clear_undoer();
+        TextEdit::store_state(ui.ctx(), id, state);
+    }
+    response
+}
 
 fn open_shortcut(ctx: &eg::Context) -> bool {
     // Use modifiers at key-down even when Command was released before this frame.
@@ -150,6 +181,7 @@ pub struct App {
     inputs: Vec<Input>,
     archive: Option<PathBuf>,
     archive_ready: bool,
+    large_tar: bool,
     rows: Vec<Entry>,
     selected: Option<usize>,
     preview: Option<Preview>,
@@ -166,7 +198,7 @@ pub struct App {
     error: bool,
     help: bool,
     pending_extract: bool,
-    total_size: u64,
+    total_size: Option<u64>,
 }
 impl App {
     pub fn new(ctx: &eg::Context, mut args: Vec<OsString>) -> Self {
@@ -203,6 +235,7 @@ impl App {
             inputs: vec![],
             archive: None,
             archive_ready: false,
+            large_tar: false,
             rows: vec![],
             selected: None,
             preview: None,
@@ -219,7 +252,7 @@ impl App {
             error: false,
             help: false,
             pending_extract: false,
-            total_size: 0,
+            total_size: None,
         };
         let flag = args
             .first()
@@ -282,6 +315,16 @@ impl App {
         let duration = job.start.elapsed().as_secs_f32();
         let cancelled = job.p.cancelled.load(Relaxed);
         self.job = None;
+        if cancelled
+            && matches!(
+                res,
+                Ok(Output::List(_) | Output::Text(_) | Output::Picture(_))
+            )
+        {
+            self.pending_extract = false;
+            self.message = "Операция отменена".into();
+            return;
+        }
         match res {
             Ok(Output::Added(files)) => {
                 self.inputs.extend(files);
@@ -289,8 +332,9 @@ impl App {
             }
             Err(e) => {
                 self.pending_extract = false;
-                self.error = !cancelled;
-                self.message = if cancelled {
+                self.large_tar = e.is::<core::TarListLimit>();
+                self.error = !cancelled || e.is::<core::RollbackFailure>();
+                self.message = if !self.error {
                     "Операция отменена".into()
                 } else {
                     format!("Ошибка: {e:#}")
@@ -298,7 +342,7 @@ impl App {
             }
             Ok(Output::List(rows)) => {
                 self.archive_ready = true;
-                self.total_size = rows.iter().filter_map(|s| s.size).sum();
+                self.total_size = rows.iter().map(|s| s.size).sum();
                 self.message = format!("Архив открыт  ·  {} объектов", rows.len());
                 self.rows = rows;
                 if std::mem::take(&mut self.pending_extract) && !cancelled {
@@ -321,7 +365,7 @@ impl App {
                     path.display()
                 );
                 if is_pack {
-                    self.password.zeroize();
+                    forget_field(ctx, WRITE_KEY, &mut self.password);
                     self.created = Some(path);
                 }
             }
@@ -340,22 +384,44 @@ impl App {
             }
         }
     }
+    fn clear_list(&mut self) {
+        self.archive_ready = false;
+        self.large_tar = false;
+        self.rows.clear();
+        self.search.zeroize();
+        self.matches = None;
+        self.selected = None;
+        if let Some(Preview::Text(text)) = &mut self.preview {
+            text.zeroize();
+        }
+        self.preview = None;
+        self.total_size = None;
+    }
+    fn close_archive(&mut self, ctx: &eg::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        forget_field(ctx, READ_KEY, &mut self.read_password);
+        TextEdit::store_state(ctx, Id::new("archive-search"), Default::default());
+        self.clear_list();
+        self.archive = None;
+        self.pending_extract = false;
+        self.result = None;
+        self.created = None;
+        self.message = "Архив закрыт".into();
+        self.error = false;
+    }
     fn open(&mut self, ctx: &eg::Context, path: PathBuf) {
         if self.job.is_some() {
             return;
         }
         if self.archive.as_ref() != Some(&path) {
-            self.read_password.zeroize()
+            forget_field(ctx, READ_KEY, &mut self.read_password);
         }
+        TextEdit::store_state(ctx, Id::new("archive-search"), Default::default());
         self.pack = false;
-        self.archive_ready = false;
+        self.clear_list();
         self.archive = Some(path.clone());
-        self.rows.clear();
-        self.search.clear();
-        self.matches = None;
-        self.selected = None;
-        self.preview = None;
-        self.total_size = 0;
         let pw = self.read_password.clone();
         self.start(ctx, "Читаю архив", move |p| {
             Ok(Output::List(core::inspect(&path, &pw, p)?))
@@ -417,18 +483,22 @@ impl App {
         let pwd = self.read_password.clone();
         self.start(ctx, "Предпросмотр", move |p| {
             let data = core::preview(&path, &pwd, &entry, p)?;
+            p.check()?;
             if image::guess_format(&data).is_ok() {
                 let mut reader =
                     image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
                 let mut limits = image::Limits::default();
                 limits.max_image_width = Some(8192);
                 limits.max_image_height = Some(8192);
-                limits.max_alloc = Some(64 << 20);
+                // Leave room for a 1024px thumbnail, RGBA conversion and the UI copy.
+                limits.max_alloc = Some(48 << 20);
                 reader.limits(limits);
                 let pic = reader
                     .decode()
                     .context("Изображение слишком большое или не поддерживается")?;
+                p.check()?;
                 let pic = pic.thumbnail(1024, 1024).to_rgba8();
+                p.check()?;
                 return Ok(Output::Picture(ColorImage::from_rgba_unmultiplied(
                     [pic.width() as usize, pic.height() as usize],
                     &pic,
@@ -717,12 +787,12 @@ impl App {
         ui.add_space(5.);
         if self.format.encrypted() {
             label(ui, "Пароль   ·   AES-256");
-            ui.add_sized(
-                [ui.available_width(), 34.],
-                TextEdit::singleline(&mut *self.password)
-                    .password(true)
-                    .hint_text("Без пароля")
-                    .margin(8),
+            password_field(
+                ui,
+                WRITE_KEY,
+                &mut self.password,
+                ui.available_width(),
+                "Без пароля",
             );
             if self.resolved() == Format::Zip && !self.password.is_empty() {
                 label(ui, "Имена файлов в ZIP останутся видны")
@@ -730,7 +800,7 @@ impl App {
         } else if !self.password.is_empty() {
             ui.colored_label(BAD, "Этот формат не поддерживает пароль");
             if ui.button("Убрать пароль").clicked() {
-                self.password.zeroize()
+                forget_field(ui.ctx(), WRITE_KEY, &mut self.password)
             }
         } else {
             label(ui, "Для шифрования выберите ZIP или 7Z")
@@ -762,7 +832,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.add_sized(
-                [ui.available_width() - 125., 36.],
+                [ui.available_width() - 235., 36.],
                 Label::new(RichText::new(name(&path)).size(20.).strong())
                     .truncate()
                     .halign(Align::Min),
@@ -771,12 +841,27 @@ impl App {
             if action(ui, "Другой…", 108., false) {
                 self.choose(ui.ctx())
             }
+            if action(ui, "Закрыть", 100., false) {
+                self.close_archive(ui.ctx())
+            }
         });
+        if self.archive.is_none() {
+            return;
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_sized(
-                    [ui.available_width() - 135., 32.],
+                    [
+                        ui.available_width()
+                            - if self.total_size.is_some() {
+                                135.
+                            } else {
+                                196.
+                            },
+                        32.,
+                    ],
                     TextEdit::singleline(&mut self.search)
+                        .id(Id::new("archive-search"))
                         .hint_text("Поиск по имени или пути")
                         .margin(7),
                 )
@@ -794,7 +879,13 @@ impl App {
             }
             label(
                 ui,
-                &format!("{}  ·  {}", self.rows.len(), size(self.total_size)),
+                &format!(
+                    "{}  ·  {}",
+                    self.rows.len(),
+                    self.total_size
+                        .map(size)
+                        .unwrap_or_else(|| "размер неизвестен".into())
+                ),
             );
         });
         ui.separator();
@@ -850,12 +941,12 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            let r = ui.add_sized(
-                [ui.available_width() - 105., 34.],
-                TextEdit::singleline(&mut *self.read_password)
-                    .password(true)
-                    .margin(8)
-                    .hint_text("Пароль архива"),
+            let r = password_field(
+                ui,
+                READ_KEY,
+                &mut self.read_password,
+                ui.available_width() - 105.,
+                "Пароль архива",
             );
             if action(ui, "Открыть", 94., false)
                 || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
@@ -876,6 +967,17 @@ impl App {
                     });
                 }
                 None => {
+                    if self.large_tar && self.job.is_none() && !self.archive_ready {
+                        label(ui, "Быстрое чтение ограничено 8 ГиБ и 120 секундами. Продолжайте только для доверенных файлов. Полное чтение может занять много времени.");
+                        if ui.button("Прочитать весь список TAR").clicked() {
+                            self.large_tar = false;
+                            let archive = path.clone();
+                            self.start(ui.ctx(), "Читаю весь список TAR", move |p| {
+                                Ok(Output::List(core::inspect_large_tar(&archive, p)?))
+                            });
+                        }
+                        return;
+                    }
                     let help = if !self.archive_ready && self.job.is_none() {
                         "Архив не открыт. Проверьте файл и пароль, затем нажмите «Открыть»."
                     } else if self.selected.is_some_and(|i| self.rows[i].dir) {
@@ -883,9 +985,9 @@ impl App {
                     } else if self.selected.is_some() && self.job.is_some() {
                         "Загружаю предпросмотр…"
                     } else if self.selected.is_some() {
-                        "Файл больше 8 МБ или недоступен для просмотра"
+                        "Файл больше 8 МиБ или недоступен для просмотра"
                     } else {
-                        "Выберите файл слева. Текст и изображения до 8 МБ можно посмотреть без извлечения на диск."
+                        "Выберите файл слева. Текст и изображения до 8 МиБ можно посмотреть без извлечения на диск."
                     };
                     label(ui, help);
                 }
@@ -958,7 +1060,7 @@ impl App {
                         if let Some(path) = self.created.clone()
                             && ui.button("Открыть архив").clicked()
                         {
-                            self.read_password.zeroize();
+                            forget_field(ui.ctx(), READ_KEY, &mut self.read_password);
                             self.open(ui.ctx(), path);
                         }
                     } else {
@@ -1222,5 +1324,89 @@ mod tests {
         let src = Path::new("source.tar.gz");
         std::fs::create_dir(t.path().join("source")).unwrap();
         assert_eq!(target(t.path(), src), t.path().join("source (2)"));
+    }
+
+    #[test]
+    fn creation_resets_password_and_editor_history() {
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        app.password.push_str("fixture-only");
+        assert_eq!(app.resolved(), Format::Seven);
+        render(&ctx, &mut app, 880., 610.);
+        assert_no_history(&ctx, WRITE_KEY);
+        app.start(&ctx, "Готово", |_| {
+            Ok(Output::Saved(PathBuf::from("example.7z"), true))
+        });
+        settle(&ctx, &mut app);
+        assert!(!app.error && app.created.is_some());
+        assert!(app.password.is_empty());
+        assert_no_history(&ctx, WRITE_KEY);
+    }
+
+    fn assert_no_history(ctx: &eg::Context, key: &str) {
+        let undo = TextEdit::load_state(ctx, Id::new(key)).unwrap().undoer();
+        let blank = (Default::default(), String::new());
+        assert!(!undo.has_undo(&blank) && !undo.has_redo(&blank) && !undo.is_in_flux());
+    }
+
+    #[test]
+    fn switching_and_closing_clear_the_read_session() {
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        app.open(&ctx, "tests/hello.rar".into());
+        settle(&ctx, &mut app);
+        assert!(app.archive_ready);
+        for switching in [true, false] {
+            app.read_password.push_str("fixture-only");
+            app.selected = Some(0);
+            app.preview = Some(Preview::Text("sample".into()));
+            app.search.push_str("old");
+            render(&ctx, &mut app, 880., 610.);
+            assert_no_history(&ctx, READ_KEY);
+            if switching {
+                app.open(&ctx, "tests/compressed.rar".into());
+            } else {
+                app.close_archive(&ctx);
+                assert!(app.archive.is_none() && !app.pending_extract);
+            }
+            assert!(app.read_password.is_empty() && !app.archive_ready);
+            assert!(app.selected.is_none() && app.preview.is_none());
+            assert!(app.rows.is_empty() && app.search.is_empty());
+            assert_no_history(&ctx, READ_KEY);
+            settle(&ctx, &mut app);
+            assert_eq!(app.archive_ready, switching);
+            assert!(!app.error && !app.message.contains("fixture-only"));
+        }
+    }
+
+    #[test]
+    fn cancelled_list_does_not_trigger_pending_extraction() {
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        let t = tempfile::tempdir().unwrap();
+        app.archive = Some(t.path().join("sample.zip"));
+        app.pending_extract = true;
+        app.start(&ctx, "Тест", |p| {
+            p.cancelled.store(true, Relaxed);
+            Ok(Output::List(Vec::new()))
+        });
+        settle(&ctx, &mut app);
+        assert!(!app.archive_ready && !app.pending_extract && !app.error && app.result.is_none());
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unknown_stream_size_is_not_zero() {
+        let ctx = eg::Context::default();
+        let mut app = App::new(&ctx, vec![]);
+        app.start(&ctx, "Тест", |_| {
+            Ok(Output::List(vec![Entry {
+                name: "stream".into(),
+                size: None,
+                dir: false,
+            }]))
+        });
+        settle(&ctx, &mut app);
+        assert!(app.archive_ready && app.total_size.is_none());
     }
 }

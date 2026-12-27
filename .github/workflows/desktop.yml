@@ -7,7 +7,27 @@ on:
 permissions:
   contents: read
 jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Check locked dependencies against RustSec
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz \
+            --output "$tool/audit.tgz"
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $tool/audit.tgz" | sha256sum --check
+          tar -xzf "$tool/audit.tgz" -C "$tool"
+          binary=$(find "$tool" -type f -name cargo-audit -print -quit)
+          "$binary" audit --deny yanked
   desktop:
+    needs: audit
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +41,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.95.0 --profile minimal -c rustfmt,clippy
@@ -34,7 +56,13 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
       - name: Archive and headless GUI tests
         run: |
-          if [ "$RUNNER_OS" = Windows ] && command -v 7z >/dev/null; then export VSEM_7Z=7z; fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            command -v 7z
+            7z i
+            export VSEM_7Z=7z
+          else
+            echo "External 7-Zip checks run on Windows only"
+          fi
           cargo test --release --locked
       - name: Build native macOS app
         if: runner.os == 'macOS'
@@ -50,10 +78,12 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/vsem-winrar.exe dist/bundle/VSEM-WinRAR.exe
             python3 -m zipfile -c dist/VSEM-WinRAR-Windows-x64.zip dist/bundle
+            python3 scripts/manifest.py dist/VSEM-WinRAR-Windows-x64.zip
           else
             cp target/release/vsem-winrar dist/bundle/
             cp assets/app.png dist/bundle/
             tar -C dist/bundle -czf dist/VSEM-WinRAR-Linux-x64.tar.gz .
+            python3 scripts/manifest.py dist/VSEM-WinRAR-Linux-x64.tar.gz
           fi
       - name: Check desktop startup on X11
         if: runner.os == 'Linux'
@@ -76,26 +106,34 @@ jobs:
             kill "$app"
             exit 1
           '
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: VSEM-WinRAR-${{ matrix.os }}
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.sha256
+            dist/*.json
           if-no-files-found: error
   apple-silicon-fallback:
+    needs: audit
     name: Package Apple Silicon on Intel
     if: github.event_name != 'pull_request'
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - run: |
           rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-darwin
           rustup default 1.95.0
           bash scripts/macos.sh aarch64-apple-darwin
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: VSEM-WinRAR-Apple-Silicon-cross
-          path: dist/VSEM-WinRAR-aarch64-apple-darwin.zip
+          path: |
+            dist/VSEM-WinRAR-aarch64-apple-darwin-cross.zip
+            dist/*.sha256
+            dist/*.json
           if-no-files-found: error

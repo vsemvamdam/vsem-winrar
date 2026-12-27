@@ -13,12 +13,16 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
-use tempfile::{NamedTempFile, tempfile};
+use tempfile::{NamedTempFile, tempfile_in};
 use walkdir::WalkDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod limits;
 mod unpack;
-pub use unpack::{Entry, extract, inspect, preview, verify};
+use limits::{DiskWriter, charge_names, space_check};
+pub use unpack::{
+    Entry, RollbackFailure, TarListLimit, extract, inspect, inspect_large_tar, preview, verify,
+};
 pub const MAX_ITEMS: usize = 200_000;
 pub const MAX_BYTES: u64 = 512 << 30;
 pub const MAX_PREVIEW: u64 = 8 << 20;
@@ -227,6 +231,7 @@ fn sources(paths: &[PathBuf], p: &Progress) -> Result<Vec<Source>> {
     let mut list = Vec::new();
     let mut unique = HashSet::new();
     let mut total = 0u64;
+    let mut name_bytes = limits::NAME_BYTES;
     for root in paths {
         ensure!(
             !root.symlink_metadata()?.is_symlink(),
@@ -252,6 +257,7 @@ fn sources(paths: &[PathBuf], p: &Progress) -> Result<Vec<Source>> {
             #[cfg(unix)]
             ensure!(!rel.contains('\\'), "Обратная косая черта в имени файла");
             let name = safe(rel)?;
+            charge_names(&mut name_bytes, &name)?;
             ensure!(
                 unique.insert(name.to_lowercase()),
                 "Повтор имени в архиве: {name}"
@@ -276,8 +282,8 @@ fn sources(paths: &[PathBuf], p: &Progress) -> Result<Vec<Source>> {
     Ok(list)
 }
 
-fn add_zip(
-    w: &mut ZipWriter<&mut File>,
+fn add_zip<W: Write + io::Seek>(
+    w: &mut ZipWriter<&mut W>,
     s: &Source,
     level: u32,
     pwd: &str,
@@ -305,26 +311,39 @@ fn add_zip(
     );
     Ok(())
 }
-fn pack_zip(out: &mut File, list: &[Source], level: u32, pwd: &str, p: &Progress) -> Result<()> {
+fn pack_zip(
+    out: &mut DiskWriter<&mut File>,
+    parent: &Path,
+    list: &[Source],
+    level: u32,
+    pwd: &str,
+    p: &Progress,
+) -> Result<()> {
     let mut w = ZipWriter::new(out);
     // Parallel deflate is bounded by the number of workers, even for long lists.
     let n = Progress::threads().min(list.len());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
     for batch in list.chunks(n) {
         p.check()?;
+        // Spill on the destination volume only. Large or space-constrained
+        // batches stream directly to the final temporary archive.
+        let bytes: u64 = batch.iter().map(|s| s.size).sum();
         if pwd.is_empty()
+            && bytes <= 256 << 20
             && batch
                 .iter()
                 .filter(|s| s.size > 65536 && !compressed(&s.path))
                 .count()
                 > 1
+            && space_check(fs4::available_space(parent)?, 2 * bytes + (16 << 20)).is_ok()
         {
             let parts = pool.install(|| {
                 batch
                     .par_iter()
                     .map(|s| -> Result<File> {
-                        let mut part = tempfile()?;
-                        let mut z = ZipWriter::new(&mut part);
+                        let mut part = tempfile_in(parent)?;
+                        let mut checked = DiskWriter::new(&mut part, parent, p);
+                        let mut z = ZipWriter::new(&mut checked);
                         add_zip(&mut z, s, level, "", p)?;
                         z.finish()?;
                         Ok(part)
@@ -332,6 +351,7 @@ fn pack_zip(out: &mut File, list: &[Source], level: u32, pwd: &str, p: &Progress
                     .collect::<Result<Vec<_>>>()
             })?;
             for part in parts {
+                p.check()?;
                 let mut a = ZipArchive::new(part)?;
                 w.raw_copy_file(a.by_index(0)?)?;
             }
@@ -344,7 +364,13 @@ fn pack_zip(out: &mut File, list: &[Source], level: u32, pwd: &str, p: &Progress
     w.finish()?;
     Ok(())
 }
-fn pack_7z(out: &mut File, list: &[Source], level: u32, pwd: &str, p: &Progress) -> Result<()> {
+fn pack_7z(
+    out: &mut DiskWriter<&mut File>,
+    list: &[Source],
+    level: u32,
+    pwd: &str,
+    p: &Progress,
+) -> Result<()> {
     use sz::encoder_options::{AesEncoderOptions, Lzma2Options};
     let mut w = sz::ArchiveWriter::new(out)?;
     w.set_encrypt_header(!pwd.is_empty());
@@ -428,8 +454,16 @@ pub fn create(
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    space_check(
+        fs4::available_space(parent)?,
+        if f == Format::Tar {
+            p.total.load(Relaxed)
+        } else {
+            0
+        },
+    )?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    let out = tmp.as_file_mut();
+    let out = &mut DiskWriter::new(tmp.as_file_mut(), parent, p);
     let single = |out: &mut dyn Write| -> Result<()> {
         ensure!(
             list.len() == 1 && !list[0].dir,
@@ -442,7 +476,7 @@ pub fn create(
         Ok(())
     };
     match f {
-        Format::Zip => pack_zip(out, &list, level, pwd, p)?,
+        Format::Zip => pack_zip(out, parent, &list, level, pwd, p)?,
         Format::Seven => pack_7z(out, &list, level, pwd, p)?,
         Format::Tar => {
             pack_tar(out, &list, p)?;

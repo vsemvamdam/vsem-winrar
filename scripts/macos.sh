@@ -56,8 +56,13 @@ cp -X LICENSE README.md "$app/Contents/Resources/"
 python3 scripts/notices.py "$target" > "$app/Contents/Resources/NOTICE.txt"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-zipfile="dist/VSEM-WinRAR-$target.zip"
+suffix=""
+if [ "$host" != "$target" ]; then suffix="-cross"; fi
+zipfile="dist/VSEM-WinRAR-${target}${suffix}.zip"
 ditto -c -k --norsrc --keepParent "$app" "$zipfile"
 ditto -x -k "$zipfile" "$stage/check"
 codesign --verify --strict "$stage/check/VSEM WinRAR.app"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  python3 scripts/manifest.py "$zipfile" "$target"
+fi
 ditto --norsrc "$app" "dist/VSEM WinRAR.app"
