@@ -73,6 +73,7 @@ impl Format {
             (".tar.gz", Self::Tgz),
             (".tgz", Self::Tgz),
             (".tar.zst", Self::Tzst),
+            (".tar.zstd", Self::Tzst),
             (".tzst", Self::Tzst),
             (".zip", Self::Zip),
             (".7z", Self::Seven),
@@ -137,6 +138,7 @@ pub fn compressed(p: &Path) -> bool {
             | "7z"
             | "gz"
             | "zst"
+            | "zstd"
             | "rar"
             | "xz"
             | "bz2"
@@ -214,7 +216,7 @@ struct Source {
     dir: bool,
 }
 impl Source {
-    fn open<'a>(&self, p: &'a Progress) -> Result<Meter<'a, BufReader<File>>> {
+    fn open_file(&self) -> Result<File> {
         ensure!(
             self.path.symlink_metadata()?.is_file(),
             "Источник изменился"
@@ -224,7 +226,13 @@ impl Source {
             file.metadata()?.len() == self.size,
             "Размер файла изменился"
         );
-        Ok(Meter(BufReader::with_capacity(128 << 10, file), p))
+        Ok(file)
+    }
+    fn open<'a>(&self, p: &'a Progress) -> Result<Meter<'a, BufReader<File>>> {
+        Ok(Meter(
+            BufReader::with_capacity(128 << 10, self.open_file()?),
+            p,
+        ))
     }
 }
 fn sources(paths: &[PathBuf], p: &Progress) -> Result<Vec<Source>> {
@@ -282,9 +290,65 @@ fn sources(paths: &[PathBuf], p: &Progress) -> Result<Vec<Source>> {
     Ok(list)
 }
 
+const ZIP_BATCH_BYTES: u64 = 256 << 20;
+
+// Keep the spill budget per batch, not per archive. Balanced subdivisions
+// avoid a serial tail for e.g. seven 37 MiB files plus their directory.
+fn zip_batches(mut rest: &[Source], workers: usize) -> impl Iterator<Item = &[Source]> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut n = workers.min(rest.len());
+        while n > 1 && rest[..n].iter().map(|s| s.size).sum::<u64>() > ZIP_BATCH_BYTES {
+            n = n.div_ceil(2);
+        }
+        let (batch, next) = rest.split_at(n);
+        rest = next;
+        Some(batch)
+    })
+}
+
+// Probe only large, ambiguous BIN inputs at normal and fast levels. Keep
+// Deflate if any sample shrinks. The full input is still read and counted once.
+fn zip_stored(s: &Source, probe: bool, p: &Progress) -> Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    if compressed(&s.path) {
+        return Ok(true);
+    }
+    if !probe
+        || s.size < 256 << 10
+        || !s
+            .path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("bin"))
+    {
+        return Ok(false);
+    }
+    let mut file = s.open_file()?;
+    // The first sample must cover more than a full Deflate history window.
+    // Short isolated samples miss repeated blocks 16–32 KiB apart.
+    let mut buf = [0; 64 << 10];
+    let end = s.size - (16 << 10);
+    for (offset, len) in [(0, 64 << 10), (end / 2, 16 << 10), (end, 16 << 10)] {
+        p.check()?;
+        file.seek(SeekFrom::Start(offset))?;
+        let sample = &mut buf[..len];
+        file.read_exact(sample)?;
+        let mut enc = flate2::write::DeflateEncoder::new(io::sink(), Compression::new(5));
+        enc.write_all(sample)?;
+        enc.try_finish()?;
+        if enc.total_out() < sample.len() as u64 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn add_zip<W: Write + io::Seek>(
     w: &mut ZipWriter<&mut W>,
     s: &Source,
+    stored: bool,
     level: u32,
     pwd: &str,
     p: &Progress,
@@ -294,7 +358,7 @@ fn add_zip<W: Write + io::Seek>(
         w.add_directory(&s.name, o)?;
         return Ok(());
     }
-    if compressed(&s.path) {
+    if stored {
         o = o.compression_method(zip::CompressionMethod::Stored)
     } else {
         o = o
@@ -323,28 +387,31 @@ fn pack_zip(
     // Parallel deflate is bounded by the number of workers, even for long lists.
     let n = Progress::threads().min(list.len());
     let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build()?;
-    for batch in list.chunks(n) {
+    let mut members = Vec::with_capacity(n);
+    for batch in zip_batches(list, n) {
         p.check()?;
-        // Spill on the destination volume only. Large or space-constrained
-        // batches stream directly to the final temporary archive.
+        members.clear();
+        for s in batch {
+            members.push((s, zip_stored(s, pwd.is_empty() && level <= 5, p)?));
+        }
         let bytes: u64 = batch.iter().map(|s| s.size).sum();
         if pwd.is_empty()
-            && bytes <= 256 << 20
-            && batch
+            && bytes <= ZIP_BATCH_BYTES
+            && members
                 .iter()
-                .filter(|s| s.size > 65536 && !compressed(&s.path))
+                .filter(|(s, stored)| s.size > 65536 && !stored)
                 .count()
                 > 1
             && space_check(fs4::available_space(parent)?, 2 * bytes + (16 << 20)).is_ok()
         {
             let parts = pool.install(|| {
-                batch
+                members
                     .par_iter()
-                    .map(|s| -> Result<File> {
+                    .map(|&(s, stored)| -> Result<File> {
                         let mut part = tempfile_in(parent)?;
                         let mut checked = DiskWriter::new(&mut part, parent, p);
                         let mut z = ZipWriter::new(&mut checked);
-                        add_zip(&mut z, s, level, "", p)?;
+                        add_zip(&mut z, s, stored, level, "", p)?;
                         z.finish()?;
                         Ok(part)
                     })
@@ -356,8 +423,8 @@ fn pack_zip(
                 w.raw_copy_file(a.by_index(0)?)?;
             }
         } else {
-            for s in batch {
-                add_zip(&mut w, s, level, pwd, p)?
+            for &(s, stored) in &members {
+                add_zip(&mut w, s, stored, level, pwd, p)?
             }
         }
     }
@@ -508,4 +575,39 @@ pub fn create(
     p.check()?;
     tmp.persist_noclobber(dest)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zip_spill_budget_is_per_batch() {
+        let groups = |sizes: &[u64], workers| {
+            let items: Vec<_> = sizes
+                .iter()
+                .map(|&mb| Source {
+                    path: PathBuf::new(),
+                    name: String::new(),
+                    size: mb << 20,
+                    dir: mb == 0,
+                })
+                .collect();
+            zip_batches(&items, workers)
+                .map(|batch| {
+                    assert!(batch.len() <= workers);
+                    assert!(
+                        batch.len() == 1
+                            || batch.iter().map(|s| s.size).sum::<u64>() <= ZIP_BATCH_BYTES
+                    );
+                    batch.len()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(groups(&[0, 36, 36, 36, 36, 36, 36, 36], 8), [8]);
+        assert_eq!(groups(&[128, 128], 8), [2]);
+        assert_eq!(groups(&[0, 37, 37, 37, 37, 37, 37, 37], 8), [4, 4]);
+        assert_eq!(groups(&[500, 1, 2], 8), [1, 2]);
+        assert_eq!(groups(&[1, 2], 1), [1, 1]);
+    }
 }

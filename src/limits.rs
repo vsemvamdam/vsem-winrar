@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::io::{Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,41 @@ pub(crate) fn space_check(free: u64, needed: u64) -> io::Result<()> {
     Ok(())
 }
 
+// One extraction, one destination volume. A run of tiny files should not
+// query the volume twice per member. Limit both bytes and file count.
+#[derive(Default)]
+pub(crate) struct ExtractionSpace(Cell<u64>);
+impl ExtractionSpace {
+    pub(crate) fn reset(&self) {
+        self.0.set(0);
+    }
+
+    pub(crate) fn preflight(
+        &self,
+        size: Option<u64>,
+        available: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        const SMALL: u64 = 64 << 10;
+        if let Some(n) = size.filter(|&n| n <= SMALL) {
+            // Charge a full slot even for an empty file. Leave extra room
+            // for allocation rounding and metadata on top of the reserve.
+            if self.0.get() == 0 {
+                let free = available()?;
+                space_check(free, n)?;
+                if free < DISK_RESERVE + 2 * RECHECK {
+                    return Ok(0);
+                }
+                self.0.set(RECHECK / SMALL);
+            }
+            self.0.set(self.0.get() - 1);
+            return Ok(n);
+        }
+        self.reset();
+        space_check(available()?, size.unwrap_or(0))?;
+        Ok(0)
+    }
+}
+
 // A preflight estimate can become stale. Recheck periodically, also for GZ/ZST
 // streams whose decoded size isn't known in advance. Always propagate I/O errors.
 pub(crate) struct DiskWriter<W> {
@@ -98,6 +134,11 @@ impl<W> DiskWriter<W> {
             progress: progress.clone(),
             until_check: 0,
         }
+    }
+
+    pub(crate) fn prechecked(mut self, bytes: u64) -> Self {
+        self.until_check = bytes.min(RECHECK);
+        self
     }
 }
 impl<W: Write> Write for DiskWriter<W> {
@@ -130,6 +171,25 @@ impl<W: Seek> Seek for DiskWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extraction_space_rechecks_and_preserves_reserve() {
+        let budget = ExtractionSpace::default();
+        let ample = || Ok(DISK_RESERVE + 2 * RECHECK);
+        let low = || Ok(DISK_RESERVE + 1);
+        assert_eq!(budget.preflight(Some(1), low).unwrap(), 0);
+        assert!(budget.preflight(Some(2), low).is_err());
+        assert_eq!(budget.preflight(Some(4), ample).unwrap(), 4);
+        for _ in 1..128 {
+            assert_eq!(budget.preflight(Some(0), || panic!()).unwrap(), 0);
+        }
+        assert!(budget.preflight(Some(2), low).is_err());
+        budget.preflight(Some(123), ample).unwrap();
+        assert!(budget.preflight(Some(65537), low).is_err());
+        assert!(budget.preflight(Some(2), low).is_err());
+        budget.preflight(Some(1), ample).unwrap();
+        assert_eq!(budget.preflight(None, low).unwrap(), 0);
+        assert!(budget.preflight(Some(2), low).is_err());
+    }
     #[test]
     fn name_and_space_boundaries() {
         let mut left = 4;

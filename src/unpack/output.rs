@@ -25,6 +25,7 @@ pub(super) struct NewDir {
     root: PathBuf,
     identity: Handle,
     journal: RefCell<Journal>,
+    space: limits::ExtractionSpace,
     armed: bool,
 }
 
@@ -63,6 +64,7 @@ impl NewDir {
         Ok(Self {
             root: root.to_owned(),
             identity,
+            space: limits::ExtractionSpace::default(),
             journal: RefCell::new(Journal {
                 files: vec![],
                 directories: BTreeSet::new(),
@@ -93,6 +95,7 @@ impl NewDir {
                 ensure!(log.directories.len() < MAX_ITEMS, "Слишком много папок");
                 charge_names(&mut log.directory_bytes, part)?;
                 fs::create_dir(path)?;
+                self.space.reset();
                 log.directories.insert(part.to_owned());
             }
         }
@@ -105,12 +108,14 @@ impl NewDir {
         } else {
             self.check_root()?;
         }
-        space_check(fs4::available_space(&self.root)?, entry.size.unwrap_or(0))?;
+        let checked = self
+            .space
+            .preflight(entry.size, || fs4::available_space(&self.root))?;
         let file = File::create_new(self.root.join(&entry.name))?;
         self.journal.borrow_mut().files.push(entry.name.clone());
         Ok(BufWriter::with_capacity(
             128 << 10,
-            DiskWriter::new(file, &self.root, p),
+            DiskWriter::new(file, &self.root, p).prechecked(checked),
         ))
     }
 

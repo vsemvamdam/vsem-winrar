@@ -213,6 +213,11 @@ impl<'a> Visit<'a> {
                             Ok(raw) => std::borrow::Cow::Borrowed(raw),
                             Err(_) => h.name()?,
                         };
+                        // Some ZIP writers include the archive root itself.
+                        if h.is_dir() && h.size() == 0 && name == "./" {
+                            self.control.check()?;
+                            continue;
+                        }
                         Entry::new(&name, h.size(), h.is_dir())?
                     };
                     if !self.needed(&e) || e.dir {

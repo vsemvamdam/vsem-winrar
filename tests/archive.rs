@@ -65,6 +65,43 @@ fn tar_zstd() -> Result<()> {
     roundtrip(Format::Tzst, "")
 }
 #[test]
+fn long_zstd_suffix_preserves_tar_members() -> Result<()> {
+    let t = tempdir()?;
+    let src = t.path().join("note.txt");
+    fs::write(&src, "contents")?;
+    let a = t.path().join("backup.tar.zst");
+    create(&[src], &a, Format::Tzst, 3, "", &progress())?;
+    let alias = t.path().join("backup.TAR.ZSTD");
+    fs::rename(a, &alias)?;
+    assert_eq!(inspect(&alias, "", &progress())?[0].name, "note.txt");
+    assert_eq!(preview(&alias, "", "note.txt", &progress())?, b"contents");
+    let dest = t.path().join("read");
+    extract(&alias, "", &dest, None, &progress())?;
+    assert_eq!(fs::read(dest.join("note.txt"))?, b"contents");
+    assert_eq!(Format::detect(Path::new("note.zstd"))?, Format::Zst);
+    Ok(())
+}
+
+#[test]
+fn zip_with_current_directory_marker() -> Result<()> {
+    let t = tempdir()?;
+    let a = t.path().join("folder.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&a)?);
+    let opts = zip::write::SimpleFileOptions::default();
+    writer.add_directory("./", opts)?;
+    writer.start_file("./note", opts)?;
+    writer.write_all(b"abc")?;
+    writer.finish()?;
+    let rows = inspect(&a, "", &progress())?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "note");
+    verify(&a, "", &progress())?;
+    let dest = t.path().join("read");
+    extract(&a, "", &dest, None, &progress())?;
+    assert_eq!(fs::read(dest.join("note"))?, b"abc");
+    Ok(())
+}
+#[test]
 fn streams() -> Result<()> {
     let t = tempdir()?;
     let input = t.path().join("f");
@@ -167,6 +204,63 @@ fn parallel_zip() -> Result<()> {
     create(&files, &a, Format::Zip, 3, "", &progress())?;
     verify(&a, "", &progress())?;
     assert_eq!(preview(&a, "", "data7", &progress())?, vec![7; 130000]);
+    Ok(())
+}
+
+#[test]
+fn zip_bin_sampling_preserves_data_order_and_progress() -> Result<()> {
+    use zip::CompressionMethod::{Deflated, Stored};
+    let t = tempdir()?;
+    let mut seed = 123456789u32;
+    let noise: Vec<_> = (0..(512 << 10))
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let mut mixed = noise.clone();
+    mixed[192 << 10..320 << 10].fill(0);
+    let input = [
+        t.path().join("noise.BIN"),
+        t.path().join("mixed.bin"),
+        t.path().join("plain.bin"),
+        t.path().join("periodic.bin"),
+    ];
+    fs::write(&input[0], &noise)?;
+    fs::write(&input[1], mixed)?;
+    fs::write(&input[2], vec![42; noise.len()])?;
+    fs::write(&input[3], noise[..24 << 10].repeat(16))?;
+    for (level, method) in [(5, Stored), (9, Deflated)] {
+        let out = t.path().join(format!("files-{level}.zip"));
+        let p = progress();
+        create(&input, &out, Format::Zip, level, "", &p)?;
+        assert_eq!(
+            p.done.load(Ordering::Relaxed),
+            3 * noise.len() as u64 + (384 << 10)
+        );
+        let zip = zip::ZipArchive::new(fs::File::open(&out)?)?;
+        for (i, expected) in [method, Deflated, Deflated, Deflated]
+            .into_iter()
+            .enumerate()
+        {
+            let member = zip.by_index_data(i)?;
+            assert_eq!(member.compression(), expected);
+            assert_eq!(
+                member.name_raw(),
+                input[i].file_name().unwrap().as_encoded_bytes()
+            );
+        }
+        let dest = t.path().join(format!("out-{level}"));
+        extract(&out, "", &dest, None, &progress())?;
+        for src in &input {
+            assert_eq!(
+                fs::read(src)?,
+                fs::read(dest.join(src.file_name().unwrap()))?
+            );
+        }
+    }
     Ok(())
 }
 #[test]

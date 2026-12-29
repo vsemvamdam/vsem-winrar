@@ -80,7 +80,7 @@ fn name(p: &Path) -> String {
 }
 fn stem(p: &Path) -> String {
     let mut n = name(p);
-    for ext in [".tar.zst", ".tar.gz"] {
+    for ext in [".tar.zst", ".tar.zstd", ".tar.gz"] {
         if n.to_ascii_lowercase().ends_with(ext) {
             n.truncate(n.len() - ext.len());
             return n;
@@ -1324,6 +1324,8 @@ mod tests {
         let src = Path::new("source.tar.gz");
         std::fs::create_dir(t.path().join("source")).unwrap();
         assert_eq!(target(t.path(), src), t.path().join("source (2)"));
+        assert_eq!(stem(Path::new("source.TAR.ZSTD")), "source");
+        assert_eq!(stem(Path::new("notes.txt.zstd")), "notes.txt");
     }
 
     #[test]
