@@ -341,8 +341,9 @@ fn copy_checked(
     control: &Control,
     buf: &mut Vec<u8>,
 ) -> Result<u64> {
-    // Full reads can pass through the 128 KiB output buffer directly.
-    buf.resize(128 << 10, 0);
+    // Reuse the buffer across entries. Larger reads increased peak memory
+    // on 7z streams with a Delta filter without improving throughput.
+    buf.resize(64 << 10, 0);
     let mut total = 0;
     loop {
         control.check()?;
