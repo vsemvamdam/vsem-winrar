@@ -49,8 +49,114 @@ fn seven_normal() -> Result<()> {
     roundtrip(Format::Seven, "")
 }
 #[test]
+fn seven_preview_stops_before_the_next_block() -> Result<()> {
+    let t = tempdir()?;
+    let first = t.path().join("first");
+    let tail = t.path().join("tail");
+    fs::write(&first, b"chosen")?;
+    fs::write(&tail, vec![23; 128 << 10])?;
+    let archive = t.path().join("two.7z");
+    create(&[first, tail], &archive, Format::Seven, 3, "", &progress())?;
+    let p = progress();
+    assert_eq!(preview(&archive, "", "first", &p)?, b"chosen");
+    assert_eq!(p.done.load(Ordering::Relaxed), 6);
+    let full = progress();
+    verify(&archive, "", &full)?;
+    assert_eq!(full.done.load(Ordering::Relaxed), 6 + (128 << 10));
+    Ok(())
+}
+#[test]
+fn tar_root_marker_cannot_hide_payload() -> Result<()> {
+    let t = tempdir()?;
+    for bytes in [b"".as_slice(), b"invalid"] {
+        let archive = t.path().join("root.tar");
+        let mut a = tar::Builder::new(fs::File::create(&archive)?);
+        let mut h = tar::Header::new_gnu();
+        h.set_path(".")?;
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(bytes.len() as u64);
+        h.set_cksum();
+        a.append(&h, bytes)?;
+        a.finish()?;
+        drop(a);
+        assert_eq!(verify(&archive, "", &progress()).is_ok(), bytes.is_empty());
+    }
+    Ok(())
+}
+#[test]
 fn seven_aes() -> Result<()> {
     roundtrip(Format::Seven, "пароль #123")
+}
+
+#[test]
+fn solid_groups_keep_order_progress_and_individual_files() -> Result<()> {
+    let t = tempdir()?;
+    let mut inputs = Vec::new();
+    for i in 0..70 {
+        let path = t.path().join(format!("part-{i:02}.txt"));
+        fs::write(&path, format!("строка {i}\n").repeat(100))?;
+        inputs.push(path);
+    }
+    for (name, size) in [("zero", 0), ("image.PNG", 75000), ("large", 131073)] {
+        let path = t.path().join(name);
+        fs::write(&path, vec![31; size])?;
+        inputs.push(path);
+    }
+    let archive = t.path().join("parts.7z");
+    let p = progress();
+    create(&inputs, &archive, Format::Seven, 5, "", &p)?;
+    let size = inputs
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .sum::<u64>();
+    assert_eq!(p.done.load(Ordering::Relaxed), size);
+    let rows = inspect(&archive, "", &progress())?;
+    assert_eq!(rows.len(), inputs.len());
+    for (row, path) in rows.iter().zip(&inputs) {
+        assert_eq!(Path::new(&row.name), Path::new(path.file_name().unwrap()));
+    }
+    let first = progress();
+    assert_eq!(
+        preview(&archive, "", "part-00.txt", &first)?,
+        fs::read(&inputs[0])?
+    );
+    assert_eq!(
+        first.done.load(Ordering::Relaxed),
+        fs::metadata(&inputs[0])?.len()
+    );
+    assert_eq!(
+        preview(&archive, "", "part-37.txt", &progress())?,
+        fs::read(&inputs[37])?
+    );
+    verify(&archive, "", &progress())?;
+    let target = t.path().join("extracted");
+    extract(&archive, "", &target, None, &progress())?;
+    for source in &inputs {
+        assert_eq!(
+            fs::read(source)?,
+            fs::read(target.join(source.file_name().unwrap()))?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn late_file_conflict_rolls_back_earlier_writes_and_implicit_parents() -> Result<()> {
+    let t = tempdir()?;
+    let archive = t.path().join("conflict.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&archive)?);
+    let opts = zip::write::SimpleFileOptions::default();
+    for i in 0..100 {
+        z.start_file(format!("items/sub/{i}"), opts)?;
+        z.write_all(b"payload")?;
+    }
+    z.start_file("items/sub/0/child", opts)?;
+    z.write_all(b"conflict")?;
+    z.finish()?;
+    let target = t.path().join("out");
+    assert!(extract(&archive, "", &target, None, &progress()).is_err());
+    assert!(!target.try_exists()?);
+    Ok(())
 }
 #[test]
 fn tar_raw() -> Result<()> {
@@ -207,19 +313,23 @@ fn parallel_zip() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn zip_bin_sampling_preserves_data_order_and_progress() -> Result<()> {
-    use zip::CompressionMethod::{Deflated, Stored};
-    let t = tempdir()?;
+fn noise_bytes(len: usize) -> Vec<u8> {
     let mut seed = 123456789u32;
-    let noise: Vec<_> = (0..(512 << 10))
+    (0..len)
         .map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
             seed as u8
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn zip_bin_sampling_preserves_data_order_and_progress() -> Result<()> {
+    use zip::CompressionMethod::{Deflated, Stored};
+    let t = tempdir()?;
+    let noise = noise_bytes(512 << 10);
     let mut mixed = noise.clone();
     mixed[192 << 10..320 << 10].fill(0);
     let input = [
@@ -261,6 +371,20 @@ fn zip_bin_sampling_preserves_data_order_and_progress() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+#[test]
+fn seven_bin_probe_preserves_matches_beyond_the_deflate_window() -> Result<()> {
+    let t = tempdir()?;
+    let input = t.path().join("data.BIN");
+    let bytes = noise_bytes(96 << 10).repeat(4);
+    fs::write(&input, &bytes)?;
+    let archive = t.path().join("blocks.7z");
+    let p = progress();
+    create(&[input], &archive, Format::Seven, 5, "", &p)?;
+    assert_eq!(p.done.load(Ordering::Relaxed), bytes.len() as u64);
+    assert!(archive.metadata()?.len() < (bytes.len() / 2) as u64);
+    assert_eq!(preview(&archive, "", "data.BIN", &progress())?, bytes);
     Ok(())
 }
 #[test]
@@ -329,6 +453,8 @@ fn actual_7zip_input_and_directory_compatibility() -> Result<()> {
     let src = t.path().join("pack");
     fs::create_dir_all(src.join("empty"))?;
     fs::write(src.join("data.txt"), "пример\n".repeat(250))?;
+    fs::write(src.join("data2.txt"), "данные".repeat(60))?;
+    fs::write(src.join("image.png"), vec![29; 4096])?;
     fs::write(src.join("zero"), "")?;
     for f in [Format::Zip, Format::Seven] {
         let external = t.path().join(format!("external.{}", f.suffix()));
@@ -374,6 +500,12 @@ fn actual_7zip_input_and_directory_compatibility() -> Result<()> {
         );
         assert!(unpacked.join("pack/empty").is_dir());
         assert!(unpacked.join("pack/zero").is_file());
+        for name in ["data2.txt", "image.png"] {
+            assert_eq!(
+                fs::read(unpacked.join("pack").join(name))?,
+                fs::read(src.join(name))?
+            );
+        }
     }
     Ok(())
 }

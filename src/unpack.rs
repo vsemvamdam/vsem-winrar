@@ -39,6 +39,7 @@ enum Op<'a> {
 struct Visit<'a> {
     op: Op<'a>,
     rows: Vec<Entry>,
+    buffer: Vec<u8>,
     names: HashSet<String>,
     data: Vec<u8>,
     hit: bool,
@@ -58,6 +59,7 @@ impl<'a> Visit<'a> {
         Self {
             op,
             rows: Vec::new(),
+            buffer: Vec::new(),
             names: HashSet::new(),
             data: vec![],
             hit: false,
@@ -106,7 +108,13 @@ impl<'a> Visit<'a> {
                 );
                 // Ask the codec for its final status even for empty entries.
                 // Never write a byte past the selected output limit.
-                let len = copy_checked(src, out, entry.size.unwrap_or(cap), &self.control)?;
+                let len = copy_checked(
+                    src,
+                    out,
+                    entry.size.unwrap_or(cap),
+                    &self.control,
+                    &mut self.buffer,
+                )?;
                 ensure!(
                     entry.size.is_none_or(|n| n == len),
                     "Размер файла не совпадает с заголовком: {}",
@@ -161,6 +169,7 @@ impl<'a> Visit<'a> {
             let path = item.path_bytes();
             let name = std::str::from_utf8(&path)?;
             if ty.is_dir() && matches!(name, "." | "./") {
+                ensure!(item.size() == 0, "Папка содержит данные файла: {name:?}");
                 continue;
             }
             let e = Entry::new(name, item.size(), ty.is_dir())?;
@@ -192,6 +201,7 @@ impl<'a> Visit<'a> {
         let metadata_phase = Arc::new(AtomicBool::new(format == Format::Zip));
         let file = Input {
             inner: file,
+            position: 0,
             control: self.control.clone(),
             metadata_phase: metadata_phase.clone(),
             left: limits::ZIP_METADATA,
@@ -250,7 +260,7 @@ impl<'a> Visit<'a> {
                         self.visit(row(h)?, &mut io::empty())?
                     }
                 } else {
-                    a.for_each_entries(|h, r| {
+                    a.for_each_entries_with_decision(|h, r| {
                         let e = row(h).map_err(|e| sz::Error::Other(e.to_string().into()))?;
                         if self.count.saturating_add(e.size.unwrap_or(0)) > self.scan_limit {
                             return Err(sz::Error::Other("Превышен лимит чтения 7z".into()));
@@ -259,8 +269,14 @@ impl<'a> Visit<'a> {
                             let size = e.size.unwrap_or(0);
                             let mut reader = Meter(&mut *r, self.progress);
                             if size > MAX_BYTES - self.count
-                                || copy_checked(&mut reader, &mut io::sink(), size, &self.control)
-                                    .map_err(|e| sz::Error::Other(e.to_string().into()))?
+                                || copy_checked(
+                                    &mut reader,
+                                    &mut io::sink(),
+                                    size,
+                                    &self.control,
+                                    &mut self.buffer,
+                                )
+                                .map_err(|e| sz::Error::Other(e.to_string().into()))?
                                     != size
                             {
                                 return Err(sz::Error::Other(
@@ -270,7 +286,11 @@ impl<'a> Visit<'a> {
                         }
                         self.visit(e, r)
                             .map_err(|e| sz::Error::Other(e.to_string().into()))?;
-                        Ok(!(self.hit && matches!(self.op, Op::Preview(_))))
+                        Ok(if self.hit && matches!(self.op, Op::Preview(_)) {
+                            sz::EntryDecision::Stop
+                        } else {
+                            sz::EntryDecision::Continue
+                        })
                     })?;
                 }
             }
@@ -319,8 +339,10 @@ fn copy_checked(
     out: &mut dyn Write,
     limit: u64,
     control: &Control,
+    buf: &mut Vec<u8>,
 ) -> Result<u64> {
-    let mut buf = [0; 32 << 10];
+    // Full reads can pass through the 128 KiB output buffer directly.
+    buf.resize(128 << 10, 0);
     let mut total = 0;
     loop {
         control.check()?;
@@ -428,7 +450,14 @@ mod tests {
         let p = Progress::default();
         let mut out = vec![];
         assert!(
-            copy_checked(&mut Cancel(p.clone()), &mut out, 1, &Control::new(&p, None)).is_err()
+            copy_checked(
+                &mut Cancel(p.clone()),
+                &mut out,
+                1,
+                &Control::new(&p, None),
+                &mut Vec::new()
+            )
+            .is_err()
         );
         assert!(out.is_empty());
     }

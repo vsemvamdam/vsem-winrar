@@ -216,6 +216,23 @@ struct Source {
     dir: bool,
 }
 impl Source {
+    fn text(&self) -> bool {
+        let ext = self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "txt" | "csv" | "tsv" | "json" | "jsonl" | "xml" | "log" | "html" | "sql" | "md"
+        )
+    }
+    fn wav(&self) -> bool {
+        self.path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    }
+
     fn open_file(&self) -> Result<File> {
         ensure!(
             self.path.symlink_metadata()?.is_file(),
@@ -309,15 +326,10 @@ fn zip_batches(mut rest: &[Source], workers: usize) -> impl Iterator<Item = &[So
     })
 }
 
-// Probe only large, ambiguous BIN inputs at normal and fast levels. Keep
-// Deflate if any sample shrinks. The full input is still read and counted once.
-fn zip_stored(s: &Source, probe: bool, p: &Progress) -> Result<bool> {
+// The full input is still read and counted once after probing.
+fn bin_resists_deflate(s: &Source, p: &Progress) -> Result<bool> {
     use std::io::{Seek, SeekFrom};
-    if compressed(&s.path) {
-        return Ok(true);
-    }
-    if !probe
-        || s.size < 256 << 10
+    if s.size < 256 << 10
         || !s
             .path
             .extension()
@@ -345,6 +357,19 @@ fn zip_stored(s: &Source, probe: bool, p: &Progress) -> Result<bool> {
     Ok(true)
 }
 
+fn deflate_level(s: &Source, level: u32) -> u32 {
+    if level < 5 || s.size < 64 << 10 {
+        return level;
+    }
+    if s.text() {
+        level.max(7)
+    } else if s.wav() {
+        9
+    } else {
+        level
+    }
+}
+
 fn add_zip<W: Write + io::Seek>(
     w: &mut ZipWriter<&mut W>,
     s: &Source,
@@ -363,7 +388,7 @@ fn add_zip<W: Write + io::Seek>(
     } else {
         o = o
             .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(level.into()))
+            .compression_level(Some(deflate_level(s, level).into()))
     }
     if !pwd.is_empty() {
         o = o.with_aes_encryption(zip::AesMode::Aes256, pwd)
@@ -392,7 +417,9 @@ fn pack_zip(
         p.check()?;
         members.clear();
         for s in batch {
-            members.push((s, zip_stored(s, pwd.is_empty() && level <= 5, p)?));
+            let stored =
+                compressed(&s.path) || (pwd.is_empty() && level <= 5 && bin_resists_deflate(s, p)?);
+            members.push((s, stored));
         }
         let bytes: u64 = batch.iter().map(|s| s.size).sum();
         if pwd.is_empty()
@@ -431,6 +458,42 @@ fn pack_zip(
     w.finish()?;
     Ok(())
 }
+fn lzma2_options(
+    source: &Source,
+    size: u64,
+    level: u32,
+    p: &Progress,
+) -> Result<sz::encoder_options::Lzma2Options> {
+    use sz::encoder_options::Lzma2Options;
+    // A failed Deflate probe does not exclude longer-range matches.
+    let fast_bin = level <= 5 && bin_resists_deflate(source, p)?;
+    let preset = if fast_bin { 1 } else { level.min(7) };
+    let threads = if size > 16 << 20 {
+        Progress::threads().min(4)
+    } else {
+        1
+    };
+    let mut options = if threads == 1 {
+        Lzma2Options::from_level(preset)
+    } else {
+        let chunk = if fast_bin { 2 << 20 } else { 4 << 20 };
+        Lzma2Options::from_level_mt(preset, threads as u32, chunk)
+    };
+    // A block cannot refer back farther than its own length. Keep the
+    // preset dictionary for large high-compression inputs.
+    let max_dict = match preset {
+        1 => 1 << 20,
+        2 => 2 << 20,
+        3..=5 if size > 2 << 20 && (source.text() || source.wav()) => 2 << 20,
+        3 | 4 => 4 << 20,
+        5 | 6 => 8 << 20,
+        _ => 16 << 20,
+    };
+    options.set_dictionary_size(size.clamp(4096, max_dict).next_power_of_two() as u32);
+    options.set_cancellation(p.cancelled.clone());
+    Ok(options)
+}
+
 fn pack_7z(
     out: &mut DiskWriter<&mut File>,
     list: &[Source],
@@ -438,22 +501,56 @@ fn pack_7z(
     pwd: &str,
     p: &Progress,
 ) -> Result<()> {
-    use sz::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use sz::encoder_options::AesEncoderOptions;
     let mut w = sz::ArchiveWriter::new(out)?;
     w.set_encrypt_header(!pwd.is_empty());
-    for s in list {
+    let mut rest = list;
+    while let Some(s) = rest.first() {
         p.check()?;
+        // Share LZMA2 history for consecutive small files. Bound both
+        // retained input (2 MiB) and the cost of reading a single member.
+        let count = rest
+            .iter()
+            .take(32)
+            .take_while(|s| !s.dir && (1..=65536).contains(&s.size) && !compressed(&s.path))
+            .count()
+            .max(1);
+        let (group, next) = rest.split_at(count);
+        rest = next;
         let mut methods = Vec::new();
         if !pwd.is_empty() {
             methods.push(AesEncoderOptions::new(sz::Password::new(pwd)).into())
         }
-        let threads = if s.size > 16 << 20 {
-            Progress::threads().min(4)
+        if level <= 5 && compressed(&s.path) {
+            methods.push(sz::EncoderMethod::COPY.into());
         } else {
-            1
-        };
-        methods.push(Lzma2Options::from_level_mt(level.min(7), threads as u32, 4 << 20).into());
+            let size = group.iter().map(|s| s.size).sum();
+            methods.push(lzma2_options(s, size, level, p)?.into());
+        }
         w.set_content_methods(methods);
+        if count > 1 {
+            let mut entries = Vec::with_capacity(count);
+            let mut readers = Vec::with_capacity(count);
+            for source in group {
+                p.check()?;
+                let mut data = Vec::with_capacity(source.size as usize + 1);
+                source
+                    .open(p)?
+                    .take(source.size + 1)
+                    .read_to_end(&mut data)?;
+                ensure!(
+                    data.len() as u64 == source.size,
+                    "Размер источника изменился"
+                );
+                entries.push(sz::ArchiveEntry::from_path(
+                    &source.path,
+                    source.name.clone(),
+                ));
+                readers.push(sz::SourceReader::new(io::Cursor::new(data)));
+            }
+            w.push_archive_entries(entries, readers)?;
+            continue;
+        }
         let entry = sz::ArchiveEntry::from_path(&s.path, s.name.clone());
         let src = if s.dir { None } else { Some(s.open(p)?) };
         let added = w.push_archive_entry(entry, src)?;
@@ -580,6 +677,27 @@ pub fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_tuning_respects_fast_levels_and_small_inputs() {
+        let level = |name: &str, size: u64, requested| {
+            deflate_level(
+                &Source {
+                    path: name.into(),
+                    name: name.to_owned(),
+                    size,
+                    dir: false,
+                },
+                requested,
+            )
+        };
+        assert_eq!(level("data.JsOnL", 65536, 5), 7);
+        assert_eq!(level("data.csv", 65536, 8), 8);
+        assert_eq!(level("track.WAV", 65536, 5), 9);
+        assert_eq!(level("track.wav", 65535, 5), 5);
+        assert_eq!(level("data.txt", 65536, 4), 4);
+        assert_eq!(level("data.bin", 65536, 5), 5);
+    }
 
     #[test]
     fn zip_spill_budget_is_per_batch() {
